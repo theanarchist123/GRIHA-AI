@@ -4,23 +4,39 @@
 import { useState, useEffect } from "react";
 import { Map, Car, Train, Loader2, ArrowRight } from "lucide-react";
 
+import type { SelectedMarkerTarget } from "./MapInner";
+
 interface CommuteCalcProps {
   propertyAddress: string;
   propertyLocality?: string;
   propertyCity: string;
-  selectedDestination?: string;
+  selectedDestination?: SelectedMarkerTarget | string;
 }
 
 export function CommuteCalc({ propertyAddress, propertyLocality, propertyCity, selectedDestination }: CommuteCalcProps) {
-  const [destination, setDestination] = useState(selectedDestination || "");
+  const initialDestName = typeof selectedDestination === "string"
+    ? selectedDestination
+    : selectedDestination?.name || "";
+  const [destination, setDestination] = useState(initialDestName);
+  const [markerCoords, setMarkerCoords] = useState<{ lat?: number; lng?: number; originLat?: number; originLng?: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
 
-  // If the parent passes a new destination (e.g. from a map click), update the input box
+  // If the parent passes a new destination (e.g. from a map click), update the input box and coords
   useEffect(() => {
-    if (selectedDestination) {
+    if (!selectedDestination) return;
+    if (typeof selectedDestination === "string") {
       setDestination(selectedDestination);
+      setMarkerCoords(null);
+    } else {
+      setDestination(selectedDestination.name);
+      setMarkerCoords({
+        lat: selectedDestination.lat,
+        lng: selectedDestination.lng,
+        originLat: selectedDestination.originLat,
+        originLng: selectedDestination.originLng,
+      });
     }
   }, [selectedDestination]);
 
@@ -41,6 +57,14 @@ export function CommuteCalc({ propertyAddress, propertyLocality, propertyCity, s
         destination: destination.trim(),
       });
       if (propertyCity) params.set("city", propertyCity);
+      if (markerCoords && typeof markerCoords.lat === "number" && typeof markerCoords.lng === "number") {
+        params.set("dest_lat", String(markerCoords.lat));
+        params.set("dest_lon", String(markerCoords.lng));
+      }
+      if (markerCoords && typeof markerCoords.originLat === "number" && typeof markerCoords.originLng === "number") {
+        params.set("orig_lat", String(markerCoords.originLat));
+        params.set("orig_lon", String(markerCoords.originLng));
+      }
 
       const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/properties/commute/calculate?${params.toString()}`);
       const json = await res.json();
@@ -72,7 +96,10 @@ export function CommuteCalc({ propertyAddress, propertyLocality, propertyCity, s
             name="commute-destination"
             type="text"
             value={destination}
-            onChange={(e) => setDestination(e.target.value)}
+            onChange={(e) => {
+              setDestination(e.target.value);
+              setMarkerCoords(null);
+            }}
             onKeyDown={(e) => e.key === "Enter" && calculateCommute()}
             placeholder="e.g. Cyber City or MG Road"
             className="flex-1 px-4 py-2.5 bg-cream border border-border-custom rounded-xl text-sm font-dm focus:outline-none focus:border-forest"

@@ -454,19 +454,37 @@ chat_agent = NeighbourhoodChatAgent()
 import httpx
 
 @router.get("/commute/calculate")
-async def calculate_commute(origin: str, destination: str, city: Optional[str] = None):
-    """Calculate commute using strict Nominatim geocoding and OSRM road routing."""
-    orig_lat, orig_lon = await chat_agent.geocode_address(origin, allow_fallback=False)
+async def calculate_commute(
+    origin: str,
+    destination: str,
+    city: Optional[str] = None,
+    orig_lat: Optional[float] = None,
+    orig_lon: Optional[float] = None,
+    dest_lat: Optional[float] = None,
+    dest_lon: Optional[float] = None,
+):
+    """Calculate commute using strict Photon geocoding (with optional pre-resolved coords) and OSRM road routing."""
+    if orig_lat is None or orig_lon is None:
+        orig_lat, orig_lon = await chat_agent.geocode_address(origin, allow_fallback=False)
     if orig_lat is None or orig_lon is None:
         return {"status": "error", "message": "Could not geocode property origin location"}
 
-    # Try destination with city context first (if city isn't already in destination), then raw destination
-    dest_lat, dest_lon = None, None
     dest_clean = destination.strip()
-    if city and city.strip() and city.strip().lower() not in dest_clean.lower():
-        dest_lat, dest_lon = await chat_agent.geocode_address(f"{dest_clean}, {city.strip()}", allow_fallback=False)
     if dest_lat is None or dest_lon is None:
-        dest_lat, dest_lon = await chat_agent.geocode_address(dest_clean, allow_fallback=False)
+        if city and city.strip() and city.strip().lower() not in dest_clean.lower():
+            dest_lat, dest_lon = await chat_agent.geocode_address(
+                f"{dest_clean}, {city.strip()}",
+                allow_fallback=False,
+                bias_lat=orig_lat,
+                bias_lon=orig_lon,
+            )
+        if dest_lat is None or dest_lon is None:
+            dest_lat, dest_lon = await chat_agent.geocode_address(
+                dest_clean,
+                allow_fallback=False,
+                bias_lat=orig_lat,
+                bias_lon=orig_lon,
+            )
 
     if dest_lat is None or dest_lon is None:
         return {

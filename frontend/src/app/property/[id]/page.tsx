@@ -31,6 +31,7 @@ import { STATIC_IMAGES } from "@/lib/unsplash";
 import { useProperty } from "@/hooks/useProperty";
 
 import { PropertyMap } from "@/components/shared/PropertyMap";
+import type { SelectedMarkerTarget } from "@/components/shared/MapInner";
 
 function parseId(value: unknown): string | null {
   if (typeof value === "string") return value;
@@ -220,7 +221,7 @@ export default function PropertyDetailPage() {
   
   const [selectedImage, setSelectedImage] = useState(0);
   const [isScheduleModalOpen, setIsScheduleModalOpen] = useState(false);
-  const [selectedDestination, setSelectedDestination] = useState<string>("");
+  const [selectedDestination, setSelectedDestination] = useState<SelectedMarkerTarget | string>("");
 
   if (loading) {
     return (

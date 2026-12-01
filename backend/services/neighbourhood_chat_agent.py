@@ -52,15 +52,17 @@ class NeighbourhoodChatAgent:
                 parts.append(token)
         return ", ".join(parts)
 
-    async def _photon_lookup(self, query: str) -> Tuple[float | None, float | None]:
+    async def _photon_lookup(
+        self, query: str, bias_lat: float | None = None, bias_lon: float | None = None
+    ) -> Tuple[float | None, float | None]:
         """Geocode using Komoot Photon (OSM-based, no API key, works reliably from cloud IPs)."""
         try:
+            params: Dict[str, Any] = {"q": query, "limit": 1, "bbox": INDIA_BBOX, "lang": "en"}
+            if bias_lat is not None and bias_lon is not None:
+                params["lat"] = bias_lat
+                params["lon"] = bias_lon
             async with httpx.AsyncClient(verify=True, timeout=8.0) as client:
-                resp = await client.get(
-                    PHOTON_URL,
-                    params={"q": query, "limit": 1, "bbox": INDIA_BBOX, "lang": "en"},
-                    headers=HTTP_HEADERS,
-                )
+                resp = await client.get(PHOTON_URL, params=params, headers=HTTP_HEADERS)
                 resp.raise_for_status()
                 features = resp.json().get("features") or []
                 if features:
@@ -92,13 +94,16 @@ class NeighbourhoodChatAgent:
             print(f"[OpenMeteo Geocode Error] {query}: {e}")
         return None, None
 
-    async def _nominatim_lookup(self, query: str) -> Tuple[float | None, float | None]:
+    async def _nominatim_lookup(
+        self, query: str, bias_lat: float | None = None, bias_lon: float | None = None
+    ) -> Tuple[float | None, float | None]:
         """Geocode via Photon first, then Open-Meteo, avoiding Nominatim 629 blocks on cloud IPs."""
-        cache_key = query.strip().lower()
+        bias_key = f"@{round(bias_lat, 2)},{round(bias_lon, 2)}" if bias_lat is not None and bias_lon is not None else ""
+        cache_key = f"{query.strip().lower()}{bias_key}"
         if cache_key in self._geocode_cache:
             return self._geocode_cache[cache_key]
 
-        lat, lon = await self._photon_lookup(query)
+        lat, lon = await self._photon_lookup(query, bias_lat=bias_lat, bias_lon=bias_lon)
         if lat is None or lon is None:
             lat, lon = await self._open_meteo_lookup(query)
 
@@ -107,14 +112,20 @@ class NeighbourhoodChatAgent:
             return lat, lon
         return None, None
 
-    async def geocode_address(self, address: str, allow_fallback: bool = True) -> Tuple[float | None, float | None]:
+    async def geocode_address(
+        self,
+        address: str,
+        allow_fallback: bool = True,
+        bias_lat: float | None = None,
+        bias_lon: float | None = None,
+    ) -> Tuple[float | None, float | None]:
         """Fetch lat/lng for a property address using Photon/Open-Meteo."""
         fallback = (19.0760, 72.8777)
         cleaned = self._clean_address_for_geocoding(address)
         if not cleaned:
             return fallback if allow_fallback else (None, None)
 
-        lat, lon = await self._nominatim_lookup(cleaned)
+        lat, lon = await self._nominatim_lookup(cleaned, bias_lat=bias_lat, bias_lon=bias_lon)
         if lat is not None and lon is not None:
             return lat, lon
 
@@ -128,7 +139,7 @@ class NeighbourhoodChatAgent:
                 candidates.append(f"{parts[-2]}, {parts[-1]}")
 
             for candidate in candidates:
-                lat, lon = await self._nominatim_lookup(candidate)
+                lat, lon = await self._nominatim_lookup(candidate, bias_lat=bias_lat, bias_lon=bias_lon)
                 if lat is not None and lon is not None:
                     return lat, lon
 

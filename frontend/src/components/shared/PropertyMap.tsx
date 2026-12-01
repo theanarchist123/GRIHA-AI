@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import { Loader2 } from "lucide-react";
 
+import type { SelectedMarkerTarget } from "./MapInner";
+
 // Dynamic import with SSR disabled is required for react-leaflet
 const MapInner = dynamic(() => import("./MapInner"), {
   ssr: false,
@@ -17,7 +19,7 @@ const MapInner = dynamic(() => import("./MapInner"), {
 
 interface PropertyMapProps {
   propertyId: string;
-  onMarkerClick: (name: string) => void;
+  onMarkerClick: (target: SelectedMarkerTarget | string) => void;
 }
 
 export function PropertyMap({ propertyId, onMarkerClick }: PropertyMapProps) {

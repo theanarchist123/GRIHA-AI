@@ -2,10 +2,18 @@
 
 import { useEffect, useRef } from "react";
 
+export interface SelectedMarkerTarget {
+  name: string;
+  lat?: number;
+  lng?: number;
+  originLat?: number;
+  originLng?: number;
+}
+
 interface MapInnerProps {
   center: { lat: number; lng: number; address: string };
   markers: any[];
-  onMarkerClick: (name: string) => void;
+  onMarkerClick: (target: SelectedMarkerTarget | string) => void;
 }
 
 const CATEGORY_COLORS: Record<string, string> = {
@@ -98,7 +106,7 @@ export default function MapInner({ center, markers, onMarkerClick }: MapInnerPro
             <span style="font-size:10px;background:${color}22;color:${color};padding:2px 8px;border-radius:999px;font-weight:600;text-transform:uppercase">${label}</span>
             <div style="font-size:11px;color:#888;margin-top:6px">${marker.distance_m}m away</div>
             <button
-              onclick="window.__grihaMarkerClick && window.__grihaMarkerClick('${safeName}')"
+              onclick="window.__grihaMarkerClick && window.__grihaMarkerClick('${safeName}', ${Number(marker.lat)}, ${Number(marker.lng)})"
               style="margin-top:8px;width:100%;padding:6px 0;background:#1c1c1c;color:#fff;border:none;border-radius:6px;font-size:11px;font-weight:600;cursor:pointer"
             >Calculate Commute →</button>
           </div>
@@ -107,8 +115,8 @@ export default function MapInner({ center, markers, onMarkerClick }: MapInnerPro
       });
 
       // Expose click handler to window for use inside popup HTML
-      (window as any).__grihaMarkerClick = (name: string) => {
-        onMarkerClick(name);
+      (window as any).__grihaMarkerClick = (name: string, lat?: number, lng?: number) => {
+        onMarkerClick({ name, lat, lng, originLat: center.lat, originLng: center.lng });
         map.closePopup();
       };
     });
@@ -124,11 +132,11 @@ export default function MapInner({ center, markers, onMarkerClick }: MapInnerPro
 
   // Update click handler reference without rebuilding the map
   useEffect(() => {
-    (window as any).__grihaMarkerClick = (name: string) => {
-      onMarkerClick(name);
+    (window as any).__grihaMarkerClick = (name: string, lat?: number, lng?: number) => {
+      onMarkerClick({ name, lat, lng, originLat: center.lat, originLng: center.lng });
       leafletMapRef.current?.closePopup();
     };
-  }, [onMarkerClick]);
+  }, [onMarkerClick, center.lat, center.lng]);
 
   return (
     <div
