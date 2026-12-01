@@ -56,9 +56,12 @@ export default function DocumentDetailsPage({ params }: { params: { id: string }
           newDoc.clause_analysis = clauses;
           return newDoc;
         });
+      } else {
+        throw new Error(`Rewrite failed (${res.status})`);
       }
     } catch (err) {
       console.error("Rewrite failed", err);
+      alert("Couldn't rewrite this clause. The AI service may be at its usage limit. Please try again later.");
     } finally {
       setRewritingClause(null);
     }

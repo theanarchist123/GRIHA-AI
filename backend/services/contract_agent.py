@@ -3,6 +3,7 @@ Contract & Document Analysis Agent — OCR + Gemini clause analysis pipeline.
 Handles document text extraction, clause splitting, risk analysis, 
 summary generation, and natural language Q&A over documents.
 """
+import asyncio
 import json
 import traceback
 import os
@@ -14,6 +15,26 @@ import google.generativeai as genai
 from config import settings
 from database.models.document import DocumentModel
 from services.activity_logger import log_activity
+
+
+# Each model has its own quota, so the next one can answer when one is used up or overloaded.
+MODELS = ("gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-3.5-flash")
+MODEL_TIMEOUT_SECONDS = 60
+MAX_ANALYSIS_CHARS = 20000
+
+
+class AIUnavailable(Exception):
+    """No model could answer."""
+
+    def __init__(self, quota_exhausted: bool):
+        super().__init__(
+            "The AI service's usage limit has been reached." if quota_exhausted
+            else "The AI service is not responding right now."
+        )
+
+
+def parse_json_object(raw: str) -> Dict[str, Any]:
+    return json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
 
 
 class ContractAgent:
@@ -29,8 +50,24 @@ class ContractAgent:
     def __init__(self):
         if settings.gemini_api_key:
             genai.configure(api_key=settings.gemini_api_key)
-        self.model_flash = genai.GenerativeModel("gemini-3.5-flash")
-        self.model_pro = genai.GenerativeModel("gemini-3.5-flash")
+
+    async def _generate(self, contents, parse=None):
+        """Return the first model's answer that arrives (and parses, if `parse` is given)."""
+        quota_exhausted = False
+        for name in MODELS:
+            try:
+                response = await asyncio.wait_for(
+                    genai.GenerativeModel(name).generate_content_async(
+                        contents, request_options={"retry": None, "timeout": MODEL_TIMEOUT_SECONDS}
+                    ),
+                    MODEL_TIMEOUT_SECONDS,
+                )
+                text = response.text.strip()
+                return parse(text) if parse else text
+            except Exception as e:
+                quota_exhausted = quota_exhausted or "429" in str(e)
+                print(f"[ContractAgent] {name} failed: {type(e).__name__}: {str(e)[:200]}")
+        raise AIUnavailable(quota_exhausted)
 
     # ──────────────── Text Extraction ────────────────
 
@@ -92,116 +129,56 @@ class ContractAgent:
             import io
             
             img = PIL.Image.open(io.BytesIO(file_bytes))
-            model = genai.GenerativeModel("gemini-3.5-flash")
-            response = await model.generate_content_async([
+            return await self._generate([
                 "Extract all text from this document image. Return the raw text only, preserving the original structure as much as possible.",
                 img,
             ])
-            return response.text.strip()
+        except AIUnavailable:
+            raise
         except Exception as e:
             print(f"[ContractAgent] Gemini Vision OCR error: {e}")
             return ""
 
-    # ──────────────── Clause Splitting ────────────────
+    # ──────────────── Analysis ────────────────
 
-    async def split_into_clauses(self, text: str) -> List[Dict[str, Any]]:
-        """Split document text into numbered clauses via Gemini."""
-        prompt = f"""Split this legal document into individual clauses. Identify each clause with its number and heading.
+    async def analyze_text(self, text: str, doc_type: str) -> Dict[str, Any]:
+        """Clauses, risks, summary and key data in a single request, to save quota."""
+        prompt = f"""You are an Indian real estate legal expert. Analyze this {doc_type} for a tenant or buyer.
 
-Document Text:
-{text[:8000]}
+Document:
+{text[:MAX_ANALYSIS_CHARS]}
 
-Return a JSON array where each item has:
-- "clause_number": integer
-- "heading": string (clause title if any, else "")
-- "text": string (verbatim clause text)
-
-Return ONLY valid JSON array. No markdown formatting.
-"""
-        try:
-            response = await self.model_flash.generate_content_async(prompt)
-            raw = response.text.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1] if "\n" in raw else raw
-                if raw.endswith("```"):
-                    raw = raw[:-3]
-                raw = raw.strip()
-                if raw.startswith("json"):
-                    raw = raw[4:].strip()
-            clauses = json.loads(raw)
-            return clauses if isinstance(clauses, list) else []
-        except Exception as e:
-            print(f"[ContractAgent] Clause splitting error: {e}")
-            # Fallback: treat whole text as one clause
-            return [{"clause_number": 1, "heading": "Full Document", "text": text[:5000]}]
-
-    # ──────────────── Clause Analysis ────────────────
-
-    async def analyze_clauses(self, clauses: List[Dict[str, Any]], doc_type: str) -> List[Dict[str, Any]]:
-        """Analyze each clause for risk using Gemini."""
-        analyzed = []
-        
-        # Batch clauses for efficiency (max 5 per call)
-        for i in range(0, len(clauses), 5):
-            batch = clauses[i:i + 5]
-            batch_text = "\n\n".join(
-                [f"Clause {c['clause_number']}: {c.get('heading', '')}\n{c['text']}" for c in batch]
-            )
-
-            prompt = f"""You are an Indian real estate legal expert. Analyze these clauses from a {doc_type}.
-
-{batch_text}
-
-For each clause, provide:
-1. Risk level: "standard" (green), "caution" (amber), or "high" (red)
-2. Plain English meaning (1-2 sentences)
-3. Specific problem if risky (1 sentence, or empty if standard)
-4. Recommended corrected wording if risky (1 sentence, or empty if standard)
-5. Relevant Indian law section
-
-Return a JSON array:
-[
+Return ONLY a JSON object, with no markdown:
+{{
+  "summary": "2-3 sentences naming the key terms (amounts, deposit, lock-in, notice, escalation) and main risks",
+  "clauses": [
     {{
-        "clause_number": <int>,
-        "heading": "clause heading",
-        "text": "original clause text",
-        "risk_level": "standard" or "caution" or "high",
-        "meaning": "Plain English explanation",
-        "problem": "Specific issue if any",
-        "recommendation": "Corrected wording if needed",
-        "law_reference": "Relevant Act and Section"
+      "clause_number": 1,
+      "heading": "clause heading",
+      "text": "original clause text",
+      "risk_level": "standard" or "caution" or "high",
+      "meaning": "plain English, 1-2 sentences",
+      "problem": "1 sentence, empty if standard",
+      "recommendation": "safer wording in 1 sentence, empty if standard",
+      "law_reference": "relevant Indian Act and section, empty if unsure"
     }}
-]
-
-Return ONLY valid JSON. No markdown.
+  ],
+  "key_data": {{
+    "parties": [], "rent_amount": null, "deposit_amount": null, "lock_in_months": null,
+    "agreement_duration_months": null, "escalation_percent": null, "property_address": null,
+    "start_date": null, "maintenance_amount": null, "special_conditions": []
+  }}
+}}
+Include every clause. A receipt or other document without clauses gets an empty "clauses" list.
 """
-            try:
-                response = await self.model_pro.generate_content_async(prompt)
-                raw = response.text.strip()
-                if raw.startswith("```"):
-                    raw = raw.split("\n", 1)[1] if "\n" in raw else raw
-                    if raw.endswith("```"):
-                        raw = raw[:-3]
-                    raw = raw.strip()
-                    if raw.startswith("json"):
-                        raw = raw[4:].strip()
-                batch_results = json.loads(raw)
-                if isinstance(batch_results, list):
-                    analyzed.extend(batch_results)
-            except Exception as e:
-                print(f"[ContractAgent] Clause analysis batch error: {e}")
-                # Add unanalyzed clauses as standard
-                for c in batch:
-                    analyzed.append({
-                        **c,
-                        "risk_level": "standard",
-                        "meaning": "Could not analyze this clause automatically.",
-                        "problem": "",
-                        "recommendation": "",
-                        "law_reference": "",
-                    })
 
-        return analyzed
+        def parse(raw: str) -> Dict[str, Any]:
+            result = parse_json_object(raw)
+            if not isinstance(result.get("summary"), str) or not isinstance(result.get("clauses"), list):
+                raise ValueError("Incomplete analysis")
+            return result
+
+        return await self._generate(prompt, parse=parse)
 
     async def rewrite_clause(self, clause_text: str, risk_level: str, problem: str, recommendation: str, doc_type: str = "rental agreement") -> str:
         """Rewrite a high-risk clause into a safer, standard version."""
@@ -216,34 +193,8 @@ Recommendation: {recommendation}
 
 Please provide the revised clause only. Make it professional, clear, and fair to both parties. Do not include any introductory text or markdown formatting like ``` or backticks.
 """
-        try:
-            response = await self.model_pro.generate_content_async(prompt)
-            return response.text.strip()
-        except Exception as e:
-            print(f"[ContractAgent] Clause rewrite error: {e}")
-            return f"Error: Could not rewrite clause. {e}"
-
-    # ──────────────── AI Summary ────────────────
-
-    async def generate_summary(self, text: str, doc_type: str, clause_analysis: List[Dict]) -> str:
-        """Generate a one-paragraph AI summary of the document."""
-        high_risk_count = sum(1 for c in clause_analysis if c.get("risk_level") == "high")
-        caution_count = sum(1 for c in clause_analysis if c.get("risk_level") == "caution")
-
-        prompt = f"""Summarize this {doc_type} in 2-3 sentences for a property tenant/buyer.
-
-Document excerpt:
-{text[:3000]}
-
-Analysis results: {high_risk_count} high-risk clauses, {caution_count} caution clauses found.
-
-Be specific about key terms (rent amount, deposit, lock-in period, escalation clause, etc.)
-"""
-        try:
-            response = await self.model_flash.generate_content_async(prompt)
-            return response.text.strip()
-        except Exception:
-            return f"Document analyzed: {len(clause_analysis)} clauses found. {high_risk_count} high-risk, {caution_count} caution items."
+        # Raises on failure, so an error message is never displayed as a rewritten clause.
+        return await self._generate(prompt)
 
     # ──────────────── Full Analysis Pipeline ────────────────
 
@@ -256,25 +207,24 @@ Be specific about key terms (rent amount, deposit, lock-in period, escalation cl
         property_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run the full document analysis pipeline."""
-        # 1. Extract text
-        extracted_text = await self.extract_text(file_bytes, filename)
-        if not extracted_text.strip():
-            return {
-                "status": "error",
-                "message": "Could not extract text from the document. Please ensure it's a readable PDF or image.",
-            }
+        # Extract text, then analyze it. A failed analysis is reported as such, never as "standard".
+        extracted_text = ""
+        try:
+            extracted_text = await self.extract_text(file_bytes, filename)
+            if not extracted_text.strip():
+                return self._failed("Couldn't read any text from this file.", extracted_text)
+            result = await self.analyze_text(extracted_text, doc_type)
+        except AIUnavailable as e:
+            return self._failed(str(e), extracted_text)
 
-        # 2. Split into clauses
-        clauses = await self.split_into_clauses(extracted_text)
-
-        # 3. Analyze clauses
-        clause_analysis = await self.analyze_clauses(clauses, doc_type)
-
-        # 4. Generate summary
-        summary = await self.generate_summary(extracted_text, doc_type, clause_analysis)
-
-        # 5. Extract key data points
-        extracted_data = await self._extract_key_data(extracted_text, doc_type)
+        clause_analysis = [
+            c for c in result["clauses"]
+            if isinstance(c, dict) and c.get("risk_level") in ("standard", "caution", "high")
+        ]
+        summary = result["summary"]
+        if len(extracted_text) > MAX_ANALYSIS_CHARS:
+            summary += " Note: this document is long, so only its first part was analyzed."
+        extracted_data = result.get("key_data") if isinstance(result.get("key_data"), dict) else {}
 
         # Log activity
         high_risk = sum(1 for c in clause_analysis if c.get("risk_level") == "high")
@@ -294,47 +244,21 @@ Be specific about key terms (rent amount, deposit, lock-in period, escalation cl
         return {
             "status": "success",
             "extracted_text": extracted_text,
-            "clauses": clauses,
             "clause_analysis": clause_analysis,
             "ai_summary": summary,
             "extracted_data": extracted_data,
         }
 
-    async def _extract_key_data(self, text: str, doc_type: str) -> Dict[str, Any]:
-        """Extract structured key data from document text."""
-        prompt = f"""Extract key data points from this {doc_type}:
-
-{text[:4000]}
-
-Return JSON with relevant fields:
-{{
-    "parties": ["Party 1 name", "Party 2 name"],
-    "rent_amount": <int or null>,
-    "deposit_amount": <int or null>,
-    "lock_in_months": <int or null>,
-    "agreement_duration_months": <int or null>,
-    "escalation_percent": <float or null>,
-    "property_address": "address string or null",
-    "start_date": "date string or null",
-    "maintenance_amount": <int or null>,
-    "special_conditions": ["list of notable conditions"]
-}}
-
-Return ONLY valid JSON. Use null for unknown fields.
-"""
-        try:
-            response = await self.model_flash.generate_content_async(prompt)
-            raw = response.text.strip()
-            if raw.startswith("```"):
-                raw = raw.split("\n", 1)[1] if "\n" in raw else raw
-                if raw.endswith("```"):
-                    raw = raw[:-3]
-                raw = raw.strip()
-                if raw.startswith("json"):
-                    raw = raw[4:].strip()
-            return json.loads(raw)
-        except Exception:
-            return {}
+    @staticmethod
+    def _failed(reason: str, extracted_text: str) -> Dict[str, Any]:
+        return {
+            "status": "error",
+            "message": reason,
+            "extracted_text": extracted_text,
+            "clause_analysis": [],
+            "ai_summary": f"Not analyzed. {reason} Upload the file again later.",
+            "extracted_data": {},
+        }
 
     # ──────────────── Document Q&A ────────────────
 
@@ -367,8 +291,7 @@ Provide a clear, specific answer. Reference the specific document and clause whe
 If the answer is not in the documents, say so clearly.
 """
         try:
-            response = await self.model_pro.generate_content_async(prompt)
-            answer = response.text.strip()
+            answer = await self._generate(prompt)
             
             # Find which documents were referenced
             sources = []
@@ -377,6 +300,8 @@ If the answer is not in the documents, say so clearly.
                     sources.append({"filename": doc.filename, "id": str(doc.id)})
 
             return {"answer": answer, "sources": sources}
+        except AIUnavailable as e:
+            return {"answer": f"{e} Please try again later.", "sources": []}
         except Exception as e:
             print(f"[ContractAgent] Q&A error: {e}")
             return {
@@ -403,8 +328,7 @@ Focus strictly on the outcomes:
 Be concise and use a bulleted list. If a term was not discussed, do not invent it.
 """
         try:
-            response = await self.model_flash.generate_content_async(prompt)
-            return response.text.strip()
+            return await self._generate(prompt)
         except Exception as e:
             print(f"[ContractAgent] Transcript summary error: {e}")
             return "Transcript saved, but summary generation failed."
