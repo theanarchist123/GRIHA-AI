@@ -6,11 +6,12 @@ import { Map, Car, Train, Loader2, ArrowRight } from "lucide-react";
 
 interface CommuteCalcProps {
   propertyAddress: string;
+  propertyLocality?: string;
   propertyCity: string;
   selectedDestination?: string;
 }
 
-export function CommuteCalc({ propertyAddress, propertyCity, selectedDestination }: CommuteCalcProps) {
+export function CommuteCalc({ propertyAddress, propertyLocality, propertyCity, selectedDestination }: CommuteCalcProps) {
   const [destination, setDestination] = useState(selectedDestination || "");
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<any>(null);
@@ -31,10 +32,17 @@ export function CommuteCalc({ propertyAddress, propertyCity, selectedDestination
     setResult(null);
     
     try {
-      const fullOrigin = `${propertyAddress}, ${propertyCity}`;
-      const fullDest = `${destination}, ${propertyCity}`; // Assume same city for better geocoding accuracy
-      
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/properties/commute/calculate?origin=${encodeURIComponent(fullOrigin)}&destination=${encodeURIComponent(fullDest)}`);
+      const originParts = [propertyAddress, propertyLocality, propertyCity]
+        .map((p) => (p || "").trim())
+        .filter(Boolean);
+      const fullOrigin = Array.from(new Set(originParts)).join(", ");
+      const params = new URLSearchParams({
+        origin: fullOrigin,
+        destination: destination.trim(),
+      });
+      if (propertyCity) params.set("city", propertyCity);
+
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/properties/commute/calculate?${params.toString()}`);
       const json = await res.json();
       
       if (json.status === "success") {

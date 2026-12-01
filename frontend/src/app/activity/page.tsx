@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { motion } from "framer-motion";
 import Link from "next/link";
 import { useAuth } from "@clerk/nextjs";
+import { readCache, writeCache } from "@/lib/local-cache";
 import {
   Bell, CheckCircle2, MessageSquare, Scale, FileText,
   AlertTriangle, Settings, ArrowRight, Loader2, Sparkles, Filter, MapPin
@@ -41,7 +42,10 @@ export default function ActivityPage() {
   }, [userId, filter]);
 
   async function fetchActivity() {
-    setLoading(true);
+    const cacheKey = `activity-page:${filter}`;
+    const cached = userId ? readCache<ActivityItem[]>(userId, cacheKey) : null;
+    if (cached) setActivities(cached);
+    setLoading(!cached);
     try {
       let url = `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/activity/?limit=50`;
       if (userId) url += `&clerk_id=${userId}`;
@@ -51,6 +55,7 @@ export default function ActivityPage() {
       const json = await res.json();
       if (json.status === "success") {
         setActivities(json.data || []);
+        if (userId) writeCache(userId, cacheKey, json.data || []);
       }
     } catch (err) {
       console.error("Failed to fetch activity:", err);

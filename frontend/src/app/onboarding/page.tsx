@@ -6,6 +6,7 @@ import { useUser } from "@clerk/nextjs";
 import { motion, AnimatePresence } from "framer-motion";
 import { STATIC_IMAGES } from "@/lib/unsplash";
 import { AgentProgress } from "@/components/shared/AgentProgress";
+import { useLocationSuggestions } from "@/lib/locations";
 
 const ONBOARDING_IMAGES = [
   STATIC_IMAGES.onboarding1,
@@ -68,10 +69,13 @@ export default function OnboardingPage() {
   const [intent, setIntent] = useState<string>("");
   const [city, setCity] = useState("");
   const [citySearch, setCitySearch] = useState("");
-  const [locationSuggestions, setLocationSuggestions] = useState<string[]>([]);
   const [selectedPrefs, setSelectedPrefs] = useState<string[]>([]);
   const [dealBreakers, setDealBreakers] = useState("");
   const [bhk, setBhk] = useState<string>("");
+  const { suggestions: locationSuggestions, loading: loadingSuggestions } = useLocationSuggestions(
+    citySearch,
+    step === 1 && citySearch !== city
+  );
 
   // Gate onboarding: only show to newly created accounts on their first visit
   useEffect(() => {
@@ -120,31 +124,6 @@ export default function OnboardingPage() {
       cancelled = true;
     };
   }, [isLoaded, user, router]);
-
-  const fetchLocationSuggestions = async (query: string) => {
-    if (!query || query.length < 2) {
-      setLocationSuggestions([]);
-      return;
-    }
-    try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/locations/autocomplete?q=${encodeURIComponent(query)}`);
-      if (res.ok) {
-        const data = await res.json();
-        setLocationSuggestions(Array.isArray(data) ? data.slice(0, 8) : []);
-        return;
-      }
-    } catch {
-      // Backend not available — use fallback
-    }
-    const fallback = [
-      "Mumbai, Maharashtra", "Andheri West, Mumbai", "Bandra West, Mumbai", "Powai, Mumbai",
-      "Thane, Maharashtra", "Pune, Maharashtra", "Bangalore, Karnataka", "Koramangala, Bangalore",
-      "Indiranagar, Bangalore", "Delhi, NCR", "Gurgaon, Haryana", "Noida, Uttar Pradesh",
-      "Hyderabad, Telangana", "Chennai, Tamil Nadu", "Kolkata, West Bengal",
-    ];
-    const matches = fallback.filter(l => l.toLowerCase().includes(query.toLowerCase()));
-    setLocationSuggestions(matches.slice(0, 8));
-  };
 
   const addAIMessage = useCallback((content: string) => {
     setIsTyping(true);
@@ -395,22 +374,25 @@ export default function OnboardingPage() {
                       type="text"
                       value={citySearch}
                       onChange={(e) => {
-                        const val = e.target.value;
-                        setCitySearch(val);
-                        fetchLocationSuggestions(val);
+                        setCitySearch(e.target.value);
+                        // A previously picked suggestion no longer matches the text.
+                        setCity("");
                       }}
                       placeholder="Type a city or locality..."
+                      autoComplete="off"
                       className="w-full px-4 py-3 bg-surface border border-border-custom rounded-xl text-sm font-dm focus:outline-none focus:border-forest"
                     />
+                    {loadingSuggestions && locationSuggestions.length === 0 && (
+                      <p className="mt-1 px-4 text-xs font-dm text-muted">Searching locations...</p>
+                    )}
                     {locationSuggestions.length > 0 && (
-                      <div className="absolute top-full left-0 right-0 bg-surface border border-border-custom rounded-xl mt-1 overflow-hidden shadow-lg z-10">
+                      <div className="absolute top-full left-0 right-0 bg-surface border border-border-custom rounded-xl mt-1 overflow-hidden shadow-lg z-10 max-h-64 overflow-y-auto">
                         {locationSuggestions.map((c) => (
                           <button
                             key={c}
                             onClick={() => {
                               setCity(c);
                               setCitySearch(c);
-                              setLocationSuggestions([]);
                             }}
                             className={`block w-full text-left px-4 py-2.5 text-sm font-dm hover:bg-cream transition-colors ${
                               city === c ? "bg-forest/10 text-forest font-semibold" : "text-charcoal"

@@ -27,6 +27,7 @@ import {
 import Link from "next/link";
 import { useUser } from "@clerk/nextjs";
 import { buildWebSocketUrl } from "@/lib/api";
+import { readCache, writeCache } from "@/lib/local-cache";
 
 const ACTIVITY_ICONS: Record<string, { icon: typeof Home; color: string }> = {
   match: { icon: Home, color: "bg-forest text-white" },
@@ -132,6 +133,10 @@ export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [searchProgress, setSearchProgress] = useState(0);
   const [searchNotice, setSearchNotice] = useState<string>("");
+  const [loadError, setLoadError] = useState(false);
+  const [slowServer, setSlowServer] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [reloadCount, setReloadCount] = useState(0);
   const [scraping, setScraping] = useState(false);
   const [scrapeProgress, setScrapeProgress] = useState(0);
   const [scrapeStatus, setScrapeStatus] = useState("");
@@ -312,179 +317,154 @@ export default function DashboardPage() {
   }, [isLoaded, user?.id, user?.primaryEmailAddress?.emailAddress, user?.firstName, user?.lastName]);
 
   useEffect(() => {
-    let progressTimer: ReturnType<typeof setInterval> | null = null;
-    let finishTimer: ReturnType<typeof setTimeout> | null = null;
-    let isCancelled = false;
+    if (!isLoaded) return;
 
-    async function fetchData() {
-      setLoading(true);
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
+    let isCancelled = false;
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:10000";
+    const userId = user?.id || "guest";
+
+    const params = new URLSearchParams();
+    if (filters.location) params.set("location", filters.location);
+    if (filters.bhk && filters.bhk !== "Any BHK") params.set("bhk", filters.bhk);
+    if (filters.gated) params.set("gated", "true");
+    if (filters.pet) params.set("pet", "true");
+    if (filters.parking) params.set("parking", "true");
+    const hasActiveFilters = params.toString() !== "";
+    const listingsKey = `listings:${params.toString()}`;
+
+    // Retries network errors and the 502/503/504 a waking server can return.
+    const fetchJson = async (url: string) => {
+      for (let attempt = 1; ; attempt++) {
+        let res: Response | null = null;
+        try {
+          res = await fetch(url);
+        } catch (err) {
+          if (attempt >= 3) throw err;
+        }
+        if (res?.ok) return res.json();
+        if (res && (attempt >= 3 || ![502, 503, 504].includes(res.status))) {
+          throw new Error(`Request failed (${res.status})`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, attempt * 2000));
+      }
+    };
+
+    const applyPipeline = (data: any) => {
+      setPipelineData(data);
+      const ids = new Set<string>();
+      Object.values(data).forEach((arr: any) => arr.forEach((item: any) => ids.add(item.property_id)));
+      setSavedPipelineIds(ids);
+    };
+    const applyAlerts = (data: any[]) => setSavedAlertIds(new Set(data.map((item: any) => item.property_id)));
+    const applyVisits = (data: any[]) =>
+      setUpcomingVisits(data.filter((v: any) => v.status === "scheduled").length);
+
+    // Each section shows its last-seen data at once, then updates as its own request returns.
+    const loadSection = async (key: string, url: string, apply: (data: any) => void) => {
+      const cached = readCache<any>(userId, key);
+      if (cached) apply(cached);
+      try {
+        const json = await fetchJson(url);
+        if (isCancelled || !json.data) return;
+        apply(json.data);
+        writeCache(userId, key, json.data);
+      } catch (e) {
+        console.error(`Failed to load ${key}:`, e);
+      }
+    };
+
+    if (user?.id) {
+      loadSection("activity", `${apiUrl}/api/activity/?clerk_id=${encodeURIComponent(user.id)}`, (data) =>
+        setRecentActivity(Array.isArray(data) ? data : [])
+      );
+    } else {
+      setRecentActivity([]);
+    }
+
+    if (userEmail) {
+      const query = `user_email=${encodeURIComponent(userEmail)}`;
+      loadSection("pipeline", `${apiUrl}/api/pipeline/?${query}`, applyPipeline);
+      loadSection("alerts", `${apiUrl}/api/alerts/?${query}`, applyAlerts);
+      loadSection("visits", `${apiUrl}/api/visits/?${query}`, applyVisits);
+    }
+
+    async function fetchListings() {
+      const cached = readCache<any[]>(userId, listingsKey);
+      const hasCached = Boolean(cached && cached.length > 0);
+
+      setLoadError(false);
+      setSlowServer(false);
+      setSearchNotice("");
+      setTopMatches(hasCached ? cached!.map(normalizeProperty) : []);
+      setLoading(!hasCached);
+      setRefreshing(true);
       setSearchProgress(12);
       progressTimer = setInterval(() => {
         setSearchProgress((prev) => (prev >= 90 ? prev : prev + 9));
       }, 160);
-
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:10000";
+      const slowTimer = setTimeout(() => {
+        if (!isCancelled) setSlowServer(true);
+      }, 5000);
 
       try {
-        const hasActiveFilters =
-          Boolean(filters.location) ||
-          (Boolean(filters.bhk) && filters.bhk !== "Any BHK") ||
-          filters.gated ||
-          filters.pet ||
-          filters.parking;
-
         let apiProperties: any[] = [];
 
         if (hasActiveFilters) {
-          const params = new URLSearchParams();
-          if (filters.location) params.set("location", filters.location);
-          if (filters.bhk && filters.bhk !== "Any BHK") params.set("bhk", filters.bhk);
-          if (filters.gated) params.set("gated", "true");
-          if (filters.pet) params.set("pet", "true");
-          if (filters.parking) params.set("parking", "true");
-          if (user?.id) params.set("clerk_id", user.id);
-
-          const searchUrl = `${apiUrl}/api/properties/search?${params.toString()}`;
-          let searchRes;
-          let retryCount = 0;
-          while (retryCount < 3) {
-            try {
-              searchRes = await fetch(searchUrl);
-              break;
-            } catch (err) {
-              retryCount++;
-              if (retryCount >= 3) throw err;
-              await new Promise((resolve) => setTimeout(resolve, 1000));
-            }
-          }
-
-          if (!searchRes) throw new Error("Failed to fetch after retries");
-          const searchJson = await searchRes.json();
+          const searchParamsWithUser = new URLSearchParams(params);
+          if (user?.id) searchParamsWithUser.set("clerk_id", user.id);
+          const searchJson = await fetchJson(`${apiUrl}/api/properties/search?${searchParamsWithUser.toString()}`);
           apiProperties = Array.isArray(searchJson.results)
             ? searchJson.results
             : Array.isArray(searchJson.data)
               ? searchJson.data
               : [];
 
-          if (searchJson?.meta?.fallback_applied && searchJson?.meta?.requested_bhk && filters.location) {
+          if (!isCancelled && searchJson?.meta?.fallback_applied && searchJson?.meta?.requested_bhk && filters.location) {
             setSearchNotice(
               `No exact ${searchJson.meta.requested_bhk} listings found in ${filters.location}. Showing currently available homes in this location.`
             );
-          } else {
-            setSearchNotice("");
           }
-        } else {
-          setSearchNotice("");
-          if (user?.id) {
-            const myRes = await fetch(
-              `${apiUrl}/api/properties/my-matches?clerk_id=${encodeURIComponent(user.id)}`
-            );
-            if (myRes.ok) {
-              const myJson = await myRes.json();
-              apiProperties = Array.isArray(myJson.data) ? myJson.data : [];
-            }
-          }
+        } else if (user?.id) {
+          const myJson = await fetchJson(`${apiUrl}/api/properties/my-matches?clerk_id=${encodeURIComponent(user.id)}`);
+          apiProperties = Array.isArray(myJson.data) ? myJson.data : [];
         }
 
+        if (isCancelled) return;
         setTopMatches(apiProperties.map(normalizeProperty));
+        writeCache(userId, listingsKey, apiProperties);
 
-        // Fetch user-specific AI Activity feed
-        if (user?.id) {
-          try {
-            const actRes = await fetch(`${apiUrl}/api/activity/?clerk_id=${encodeURIComponent(user.id)}`);
-            if (actRes.ok) {
-              const actJson = await actRes.json();
-              setRecentActivity(Array.isArray(actJson.data) ? actJson.data : []);
-            } else {
-              setRecentActivity([]);
-            }
-          } catch {
-            setRecentActivity([]);
-          }
-        } else {
-          setRecentActivity([]);
-        }
-
-        // Fetch Pipeline, Alerts & Visits for logged-in user
-        if (userEmail) {
-          try {
-            const [plRes, alRes, visitRes] = await Promise.all([
-              fetch(`${apiUrl}/api/pipeline/?user_email=${encodeURIComponent(userEmail)}`),
-              fetch(`${apiUrl}/api/alerts/?user_email=${encodeURIComponent(userEmail)}`),
-              fetch(`${apiUrl}/api/visits/?user_email=${encodeURIComponent(userEmail)}`),
-            ]);
-            if (plRes.ok) {
-              const plJson = await plRes.json();
-              if (plJson.data) {
-                setPipelineData(plJson.data);
-                const plIds = new Set<string>();
-                Object.values(plJson.data).forEach((arr: any) => {
-                  arr.forEach((item: any) => plIds.add(item.property_id));
-                });
-                setSavedPipelineIds(plIds);
-              }
-            }
-            if (alRes.ok) {
-              const alJson = await alRes.json();
-              if (alJson.data) {
-                setSavedAlertIds(new Set(alJson.data.map((item: any) => item.property_id)));
-              }
-            }
-            if (visitRes.ok) {
-              const visitJson = await visitRes.json();
-              if (visitJson.data) {
-                setUpcomingVisits(visitJson.data.filter((v: any) => v.status === "scheduled").length);
-              }
-            }
-          } catch (e) {
-            console.error("Failed to fetch dashboard user data:", e);
-            setPipelineData({ shortlisted: [], underReview: [], negotiating: [], offerMade: [] });
-          }
-        } else {
-          setPipelineData({ shortlisted: [], underReview: [], negotiating: [], offerMade: [] });
-        }
-
-        // ============================================================
-        // AUTO-TRIGGER SCRAPING when location is set but 0 DB results
-        // ============================================================
-        if (apiProperties.length === 0 && filters.location && !isCancelled) {
-          // Start live scraping automatically
+        // AUTO-TRIGGER SCRAPING when the server confirms there are no results for a location.
+        if (apiProperties.length === 0 && filters.location && !(filters as any)._refresh) {
           startScraping(filters.location, filters.bhk || "Any BHK");
         }
-
       } catch (e) {
         console.error("Failed to fetch dashboard data:", e);
+        if (!isCancelled) setLoadError(true);
       } finally {
+        clearTimeout(slowTimer);
         if (progressTimer) {
           clearInterval(progressTimer);
           progressTimer = null;
         }
         if (!isCancelled) {
-          setSearchProgress(100);
-          finishTimer = setTimeout(() => {
-            if (!isCancelled) {
-              setLoading(false);
-              setSearchProgress(0);
-            }
-          }, 220);
+          setSlowServer(false);
+          setRefreshing(false);
+          setLoading(false);
+          setSearchProgress(0);
         }
       }
     }
 
-    if (isLoaded) {
-      fetchData();
-    }
+    fetchListings();
 
     return () => {
       isCancelled = true;
       if (progressTimer) {
         clearInterval(progressTimer);
       }
-      if (finishTimer) {
-        clearTimeout(finishTimer);
-      }
     };
-  }, [filters, isLoaded, user?.id, userEmail]);
+  }, [filters, isLoaded, user?.id, userEmail, reloadCount]);
 
   const handleApplyFilters = (nextFilters: DashboardSearchFilters) => {
     setFilters(nextFilters);
@@ -539,6 +519,29 @@ export default function DashboardPage() {
                   Searching listings{filters.location ? ` in ${filters.location}` : ""}
                   {filters.bhk && filters.bhk !== "Any BHK" ? ` for ${filters.bhk}` : ""}...
                 </p>
+              </div>
+            )}
+
+            {refreshing && !loading && (
+              <p role="status" className="mb-3 text-xs font-dm text-muted">
+                {slowServer ? "Waking up the server. " : ""}Showing your last results while we update them...
+              </p>
+            )}
+            {loading && slowServer && (
+              <p role="status" className="mb-3 text-xs font-dm text-muted">
+                The server is waking up. This can take about a minute.
+              </p>
+            )}
+            {loadError && (
+              <div role="alert" className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-warm-gold/30 bg-warm-gold/10 px-3 py-2 text-xs font-dm text-charcoal">
+                <span>
+                  {topMatches.length > 0
+                    ? "Could not update listings. These are your last saved results."
+                    : "Could not load listings."}
+                </span>
+                <button onClick={() => setReloadCount((n) => n + 1)} className="font-semibold text-forest hover:underline shrink-0">
+                  Retry
+                </button>
               </div>
             )}
 
@@ -597,7 +600,7 @@ export default function DashboardPage() {
                 ))}
               </AnimatePresence>
 
-              {!loading && !scraping && topMatches.length === 0 && (
+              {!loading && !scraping && !loadError && topMatches.length === 0 && (
                 <div className="flex flex-col items-center gap-4 p-8 border border-dashed border-border-custom rounded-xl w-full text-center">
                   <Search className="w-8 h-8 text-muted" />
                   <div>

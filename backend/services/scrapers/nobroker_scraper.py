@@ -64,7 +64,7 @@ class NoBrokerScraper(BaseScraper):
             f"https://www.nobroker.in/api/v3/multi/property/filter"
             f"?city={city_code}&type=rent&sharedAccomodation=0"
             f"&orderBy=added_date%20desc&latLongFilter=false"
-            f"&pageNo=1&searchParam=ABS&limit=15"
+            f"&pageNo=1&searchParam=W3t9XQ==&limit=15"
             f"&radius=2.0&rent=0,500000&bhk={n}"
         )
 
@@ -97,8 +97,8 @@ class NoBrokerScraper(BaseScraper):
             if api_listings:
                 print(f"  [nobroker] API: {len(api_listings)} listings")
 
-        # Strategy 3: Playwright as last resort
-        if len(listings) < 3:
+        # Strategy 3: Playwright as last resort (only if installed)
+        if len(listings) < 3 and self.has_playwright():
             print("  [nobroker] Trying Playwright fallback...")
             pw_listings = await self._try_playwright(locality, city, bhk, page_url)
             existing_ids = {l["external_id"] for l in listings}

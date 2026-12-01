@@ -4,6 +4,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
+from fastapi.encoders import jsonable_encoder
 from database.models.property import Property
 from database.models.search_history import SearchHistory
 from database.models.match import Match
@@ -103,6 +104,11 @@ def _real_listings_guard() -> list[dict]:
     ]
 
 
+def _list_items(properties: list[Property]) -> list[dict]:
+    """List responses omit the embedding: hundreds of floats per property that no page uses."""
+    return [jsonable_encoder(p, exclude={"embedding"}) for p in properties]
+
+
 async def _enrich_missing_card_content(properties: list[Property], limit: int = 6) -> None:
     pending = [prop for prop in properties if not prop.ai_card_summary][:limit]
     for prop in pending:
@@ -144,7 +150,7 @@ async def list_properties(
     properties = await Property.find(final_query).sort("-created_at").skip(skip).limit(limit).to_list()
     # Run enrichment in the background so we don't block the API response
     asyncio.create_task(_enrich_missing_card_content(properties))
-    return {"status": "success", "data": properties, "total": total, "skip": skip, "limit": limit}
+    return {"status": "success", "data": _list_items(properties), "total": total, "skip": skip, "limit": limit}
 
 @router.get("/my-matches")
 async def get_my_matches(clerk_id: Optional[str] = None, limit: int = 30):
@@ -201,7 +207,7 @@ async def get_my_matches(clerk_id: Optional[str] = None, limit: int = 30):
     asyncio.create_task(_enrich_missing_card_content(ordered_props))
     return {
         "status": "success",
-        "data": ordered_props,
+        "data": _list_items(ordered_props),
         "total": len(ordered_props),
         "has_history": True,
     }
@@ -338,7 +344,7 @@ async def search_properties(
     asyncio.create_task(_enrich_missing_card_content(results))
     return {
         "status": "success",
-        "data": results,
+        "data": _list_items(results),
         "total": total,
         "skip": skip,
         "limit": limit,
@@ -448,56 +454,67 @@ chat_agent = NeighbourhoodChatAgent()
 import httpx
 
 @router.get("/commute/calculate")
-async def calculate_commute(origin: str, destination: str):
-    """Calculate commute using robust geocoding and OSRM for routing."""
-    async with httpx.AsyncClient(verify=True) as client:
-        # Geocode origin using our robust agent
-        try:
-            orig_lat, orig_lon = await chat_agent.geocode_address(origin)
-            if not orig_lat or not orig_lon:
-                return {"status": "error", "message": "Could not find origin location"}
-        except Exception:
-            return {"status": "error", "message": "Could not find origin location"}
-            
-        # Geocode destination using our robust agent
-        try:
-            dest_lat, dest_lon = await chat_agent.geocode_address(destination)
-            if not dest_lat or not dest_lon:
-                return {"status": "error", "message": "Could not find destination location"}
-        except Exception:
-            return {"status": "error", "message": "Could not find destination location"}
-            
-        # Get route from OSRM
-        try:
-            osrm_url = f"http://router.project-osrm.org/route/v1/driving/{orig_lon},{orig_lat};{dest_lon},{dest_lat}?overview=false"
-            route_res = await client.get(osrm_url)
+async def calculate_commute(origin: str, destination: str, city: Optional[str] = None):
+    """Calculate commute using strict Nominatim geocoding and OSRM road routing."""
+    orig_lat, orig_lon = await chat_agent.geocode_address(origin, allow_fallback=False)
+    if orig_lat is None or orig_lon is None:
+        return {"status": "error", "message": "Could not geocode property origin location"}
+
+    # Try destination with city context first (if city isn't already in destination), then raw destination
+    dest_lat, dest_lon = None, None
+    dest_clean = destination.strip()
+    if city and city.strip() and city.strip().lower() not in dest_clean.lower():
+        dest_lat, dest_lon = await chat_agent.geocode_address(f"{dest_clean}, {city.strip()}", allow_fallback=False)
+    if dest_lat is None or dest_lon is None:
+        dest_lat, dest_lon = await chat_agent.geocode_address(dest_clean, allow_fallback=False)
+
+    if dest_lat is None or dest_lon is None:
+        return {
+            "status": "error",
+            "message": f"Could not find '{dest_clean}'. Try a more specific landmark, locality, or city name.",
+        }
+
+    # Get route from OSRM
+    try:
+        async with httpx.AsyncClient(verify=True, timeout=12.0) as client:
+            osrm_url = (
+                f"https://router.project-osrm.org/route/v1/driving/"
+                f"{orig_lon},{orig_lat};{dest_lon},{dest_lat}?overview=false"
+            )
+            route_res = await client.get(osrm_url, headers={"User-Agent": "GrihaAI/1.0"})
             route_data = route_res.json()
-            
+
             if route_data.get("code") == "Ok" and route_data.get("routes"):
-                duration_sec = route_data["routes"][0]["duration"]
-                distance_m = route_data["routes"][0]["distance"]
-                
-                # Estimate public transit (usually 1.5x driving time + walking in Indian cities)
-                transit_sec = duration_sec * 1.5 + 900 # Add 15 mins walking
-                
+                duration_sec = float(route_data["routes"][0]["duration"])
+                distance_m = float(route_data["routes"][0]["distance"])
+
+                driving_mins = max(1, round(duration_sec / 60)) if distance_m > 50 else 0
+                distance_km = round(distance_m / 1000, 1)
+
+                # Realistic transit estimate based on routed distance
+                if distance_m <= 1200:
+                    transit_mins = max(1, round(distance_m / 80))  # walking (~4.8 km/h)
+                else:
+                    # ~22 km/h average urban transit speed + ~8 min access/wait time
+                    transit_mins = max(driving_mins, round((distance_km / 22.0) * 60 + 8))
+
                 return {
                     "status": "success",
                     "data": {
                         "driving": {
-                            "duration_mins": round(duration_sec / 60),
-                            "distance_km": round(distance_m / 1000, 1)
+                            "duration_mins": driving_mins,
+                            "distance_km": distance_km,
                         },
                         "transit": {
-                            "duration_mins": round(transit_sec / 60)
-                        }
-                    }
+                            "duration_mins": transit_mins,
+                        },
+                    },
                 }
             else:
-                return {"status": "error", "message": "Could not calculate route"}
-                
-        except Exception as e:
-            print(f"Commute error: {e}")
-            return {"status": "error", "message": "Error calculating commute"}
+                return {"status": "error", "message": "Could not calculate road route between these locations"}
+    except Exception as e:
+        print(f"Commute error: {e}")
+        return {"status": "error", "message": "Routing service temporarily unavailable. Please try again."}
 
 import random
 

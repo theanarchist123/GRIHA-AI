@@ -5,6 +5,7 @@ All platform-specific scrapers inherit from this class.
 
 import asyncio
 import hashlib
+import importlib.util
 import random
 import re
 from abc import ABC, abstractmethod
@@ -32,6 +33,11 @@ class BaseScraper(ABC):
 
     def __init__(self):
         self._last_request_time: float = 0
+        self._waf_blocked: bool = False
+
+    @staticmethod
+    def has_playwright() -> bool:
+        return importlib.util.find_spec("playwright") is not None
 
     # ------------------------------------------------------------------
     # HTTP helpers
@@ -45,7 +51,7 @@ class BaseScraper(ABC):
             "User-Agent": self._random_ua(),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
             "Accept-Language": "en-US,en;q=0.9,hi;q=0.8",
-            "Accept-Encoding": "gzip, deflate, br",
+            "Accept-Encoding": "gzip, deflate",
             "DNT": "1",
             "Connection": "keep-alive",
             "Upgrade-Insecure-Requests": "1",
@@ -78,6 +84,7 @@ class BaseScraper(ABC):
             "Upgrade-Insecure-Requests": "1"
         })
 
+        self._waf_blocked = False
         for attempt in range(2):
             try:
                 # Always bypass verify due to local cert issues
@@ -85,14 +92,16 @@ class BaseScraper(ABC):
                     timeout=timeout, follow_redirects=True, verify=False
                 ) as client:
                     response = await client.get(url, headers=headers)
-                    if response.status_code in [403, 406]:
-                        print(f"  [{self.PLATFORM_NAME}] {response.status_code} Forbidden/Not Acceptable for {url}")
-                        # Rotate User Agent
-                        headers["User-Agent"] = self._random_ua()
-                        await asyncio.sleep(2.0)
-                        continue
-                    
-                    if response.status_code in [403, 406, 429, 404, 400]:
+                    if response.status_code in [403, 406, 417]:
+                        if attempt == 0:
+                            print(f"  [{self.PLATFORM_NAME}] {response.status_code} blocked for {url}")
+                            headers["User-Agent"] = self._random_ua()
+                            await asyncio.sleep(1.0)
+                            continue
+                        self._waf_blocked = True
+                        return None
+
+                    if response.status_code in [429, 404, 400]:
                         return None
                     response.raise_for_status()
                     return response.text

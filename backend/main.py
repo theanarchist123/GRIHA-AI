@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from contextlib import asynccontextmanager
 from database.connection import init_db
 from config import settings
@@ -53,6 +54,9 @@ def _build_cors_origins() -> List[str]:
     return list(dict.fromkeys(origin.rstrip("/") for origin in origins if origin))
 
 
+# Listing responses are large JSON and compress well.
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+
 # CORS framework for frontend connectivity
 app.add_middleware(
     CORSMiddleware,
@@ -63,7 +67,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.get("/health")
+# HEAD is what many uptime monitors send.
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check():
     """Render and generic health check endpoint."""
     return {"status": "ok", "app_env": settings.app_env}

@@ -1,6 +1,7 @@
 """
 Neighbourhood API Routes — Gemini-powered locality intelligence.
 """
+import asyncio
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from typing import Optional
@@ -69,13 +70,15 @@ async def get_nearby_amenities(property_id: str):
             "hotel": ["hotel"],
             "supermarket": ["supermarket", "mall"]
         }
-        
-        all_markers = []
-        for cat, terms in categories.items():
+
+        async def _fetch_cat(cat: str, terms: list[str]):
             pois = await chat_agent.fetch_nearby_places(lat, lng, terms, radius=2000)
             for poi in pois:
                 poi["category"] = cat
-                all_markers.append(poi)
+            return pois
+
+        cat_batches = await asyncio.gather(*[_fetch_cat(cat, terms) for cat, terms in categories.items()])
+        all_markers = [poi for batch in cat_batches for poi in batch]
                 
         return {
             "status": "success",

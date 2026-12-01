@@ -1,3 +1,4 @@
+import time
 from typing import List, Optional
 
 import httpx
@@ -5,20 +6,22 @@ from fastapi import APIRouter, HTTPException, Query
 
 router = APIRouter(prefix="/api/locations", tags=["Locations"])
 
-NOMINATIM_SEARCH_URL = "https://nominatim.openstreetmap.org/search"
+# Photon is built for search-as-you-type. Nominatim's usage policy forbids autocomplete,
+# so it is only used for one-off reverse geocoding.
+PHOTON_SEARCH_URL = "https://photon.komoot.io/api/"
+PHOTON_REVERSE_URL = "https://photon.komoot.io/reverse"
 NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 USER_AGENT = "griha-ai-locations/1.0"
+INDIA_BBOX = "68.1,6.5,97.4,35.7"
+# Places people live in; skips shops, lakes, stations and the like.
+PLACE_VALUES = {
+    "city", "town", "village", "suburb", "neighbourhood", "quarter",
+    "city_block", "borough", "district", "locality", "residential",
+}
 
-FALLBACK_LOCATIONS = [
-    "Mumbai, Maharashtra",
-    "Andheri West, Mumbai",
-    "Bandra West, Mumbai",
-    "Powai, Mumbai",
-    "Bangalore, Karnataka",
-    "Koramangala, Bangalore",
-    "Delhi, NCR",
-    "Pune, Maharashtra",
-]
+CACHE_TTL_SECONDS = 24 * 60 * 60
+CACHE_MAX_ENTRIES = 1000
+_cache: dict[str, tuple[float, List[str]]] = {}
 
 
 def _format_location(item: dict) -> Optional[str]:
@@ -47,41 +50,45 @@ def _format_location(item: dict) -> Optional[str]:
 
     return None
 
+
+def _format_photon(feature: dict) -> Optional[str]:
+    props = feature.get("properties", {}) or {}
+    name = props.get("name")
+    if not name or props.get("countrycode") != "IN" or props.get("osm_value") not in PLACE_VALUES:
+        return None
+    region = props.get("city") or props.get("county") or props.get("state")
+    return f"{name}, {region}" if region and region != name else str(name)
+
+
 @router.get("/autocomplete", response_model=List[str])
-async def autocomplete_locations(q: str = Query(..., min_length=1)):
-    """Returns top location suggestions for the search query."""
-    normalized_query = q.strip()
-    if not normalized_query:
+async def autocomplete_locations(q: str = Query(..., min_length=1, max_length=100)):
+    """
+    Returns location suggestions for the search query. An empty list means no live
+    results; the frontend keeps showing its built-in matches.
+    """
+    key = q.strip().lower()
+    if not key:
         return []
 
-    suggestions: List[str] = []
+    cached = _cache.get(key)
+    if cached and time.monotonic() - cached[0] < CACHE_TTL_SECONDS:
+        return cached[1]
+
     try:
-        params = {
-            "q": normalized_query,
-            "format": "jsonv2",
-            "addressdetails": 1,
-            "limit": 10,
-            "countrycodes": "in",
-        }
-
-        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": USER_AGENT}, verify=True) as client:
-            response = await client.get(NOMINATIM_SEARCH_URL, params=params)
+        params = {"q": q.strip(), "limit": 20, "bbox": INDIA_BBOX, "lang": "en"}
+        async with httpx.AsyncClient(timeout=5.0, headers={"User-Agent": USER_AGENT}) as client:
+            response = await client.get(PHOTON_SEARCH_URL, params=params)
             response.raise_for_status()
-            payload = response.json()
+            features = response.json().get("features", [])
+    except Exception as exc:
+        print(f"  [locations] Autocomplete lookup failed: {exc!r}")
+        return []
 
-        if isinstance(payload, list):
-            for item in payload:
-                if not isinstance(item, dict):
-                    continue
-                formatted = _format_location(item)
-                if formatted and formatted not in suggestions:
-                    suggestions.append(formatted)
-                if len(suggestions) >= 10:
-                    break
-    except Exception:
-        query_l = normalized_query.lower()
-        suggestions = [name for name in FALLBACK_LOCATIONS if query_l in name.lower()][:10]
+    suggestions = list(dict.fromkeys(filter(None, (_format_photon(f) for f in features))))[:10]
 
+    if len(_cache) >= CACHE_MAX_ENTRIES:
+        _cache.clear()
+    _cache[key] = (time.monotonic(), suggestions)
     return suggestions
 
 
@@ -91,27 +98,40 @@ async def reverse_geocode_location(
     lon: float = Query(..., ge=-180, le=180),
 ):
     """Returns a concise locality string for a latitude/longitude pair."""
-    try:
-        params = {
-            "lat": lat,
-            "lon": lon,
-            "format": "jsonv2",
-            "addressdetails": 1,
-            "zoom": 14,
-        }
+    async with httpx.AsyncClient(timeout=5.0, headers={"User-Agent": USER_AGENT}, verify=True) as client:
+        # Try Photon reverse first (works reliably on cloud servers without 629 blocks)
+        try:
+            resp = await client.get(PHOTON_REVERSE_URL, params={"lat": lat, "lon": lon, "lang": "en"})
+            resp.raise_for_status()
+            features = resp.json().get("features") or []
+            if features:
+                props = features[0].get("properties", {}) or {}
+                locality = props.get("district") or props.get("suburb") or props.get("name") or props.get("locality")
+                city = props.get("city") or props.get("county") or props.get("state")
+                if locality and city and locality != city:
+                    return {"location": f"{locality}, {city}"}
+                if locality or city:
+                    return {"location": str(locality or city)}
+        except Exception:
+            pass
 
-        async with httpx.AsyncClient(timeout=4.0, headers={"User-Agent": USER_AGENT}, verify=True) as client:
+        # Fallback to Nominatim reverse
+        try:
+            params = {
+                "lat": lat,
+                "lon": lon,
+                "format": "jsonv2",
+                "addressdetails": 1,
+                "zoom": 14,
+            }
             response = await client.get(NOMINATIM_REVERSE_URL, params=params)
             response.raise_for_status()
             payload = response.json()
+            if isinstance(payload, dict):
+                formatted = _format_location(payload)
+                if formatted:
+                    return {"location": formatted}
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail="Unable to resolve current location") from exc
 
-        if not isinstance(payload, dict):
-            raise ValueError("Unexpected reverse geocode payload")
-
-        formatted = _format_location(payload)
-        if not formatted:
-            raise ValueError("Could not resolve locality")
-
-        return {"location": formatted}
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail="Unable to resolve current location") from exc
+    raise HTTPException(status_code=502, detail="Unable to resolve current location")

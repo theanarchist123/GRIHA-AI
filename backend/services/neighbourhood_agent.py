@@ -13,12 +13,11 @@ import httpx
 from config import settings
 from database.models.neighbourhood_report import NeighbourhoodReport
 from services.activity_logger import log_activity
-
-OLLAMA_API_KEY = settings.ollama_api_key or ""
+from services.ai_client import generate_llm_text
 
 class NeighbourhoodAgent:
     """
-    Ollama-powered neighbourhood intelligence.
+    AI-powered neighbourhood intelligence.
     Generates comprehensive locality reports cached for 7 days.
     """
 
@@ -26,25 +25,8 @@ class NeighbourhoodAgent:
         self.model = "nemotron-3-nano:30b"
 
     async def _ollama_generate(self, prompt: str, format_json: bool = False) -> str:
-        """Helper to call Ollama Cloud API."""
-        payload = {
-            "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
-            "stream": False
-        }
-        if format_json:
-            payload["format"] = "json"
-            
-        async with httpx.AsyncClient(verify=True) as client:
-            resp = await client.post(
-                "https://ollama.com/api/chat",
-                json=payload,
-                headers={"Authorization": f"Bearer {OLLAMA_API_KEY}"},
-                timeout=60.0
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return data.get("message", {}).get("content", "")
+        """Call Ollama when configured, otherwise fall back to Gemini."""
+        return await generate_llm_text(prompt, format_json=format_json, ollama_model=self.model)
 
     async def get_or_generate_report(
         self,

@@ -7,6 +7,7 @@ import { cn } from "@/lib/utils";
 import { useState, useRef, useEffect, createContext, useContext } from "react";
 import { SignedIn, SignedOut, SignInButton, UserButton, useUser } from "@clerk/nextjs";
 import { NotificationBell } from "./NotificationBell";
+import { useLocationSuggestions } from "@/lib/locations";
 import {
   Home,
   Search,
@@ -188,8 +189,12 @@ export function DashboardTopBar({ filters, onApplyFilters }: DashboardTopBarProp
     pet: false,
     parking: false,
   });
-  const [locationSuggestions, setLocationSuggestions] = useState<string[]>([]);
-  const [loadingSuggestions, setLoadingSuggestions] = useState(false);
+  // Suggestions open only while typing, not for a location already chosen or restored from the URL.
+  const [isTypingLocation, setIsTypingLocation] = useState(false);
+  const { suggestions: locationSuggestions, loading: loadingSuggestions } = useLocationSuggestions(
+    draftFilters.location,
+    isSearchExpanded && isTypingLocation
+  );
   const [locating, setLocating] = useState(false);
   const [locationStatus, setLocationStatus] = useState("");
   const searchRef = useRef<HTMLDivElement>(null);
@@ -211,43 +216,6 @@ export function DashboardTopBar({ filters, onApplyFilters }: DashboardTopBarProp
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
-
-  useEffect(() => {
-    if (!isSearchExpanded || !draftFilters.location.trim()) {
-      setLocationSuggestions([]);
-      return;
-    }
-
-    const controller = new AbortController();
-    const timeout = window.setTimeout(async () => {
-      try {
-        setLoadingSuggestions(true);
-        const res = await fetch(
-          `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/locations/autocomplete?q=${encodeURIComponent(draftFilters.location.trim())}`,
-          { signal: controller.signal }
-        );
-
-        if (!res.ok) {
-          setLocationSuggestions([]);
-          return;
-        }
-
-        const json = await res.json();
-        setLocationSuggestions(Array.isArray(json) ? json : []);
-      } catch (err: unknown) {
-        if (!(err instanceof DOMException && err.name === "AbortError")) {
-          setLocationSuggestions([]);
-        }
-      } finally {
-        setLoadingSuggestions(false);
-      }
-    }, 280);
-
-    return () => {
-      controller.abort();
-      window.clearTimeout(timeout);
-    };
-  }, [draftFilters.location, isSearchExpanded]);
 
   const toggleAmenity = (key: "gated" | "pet" | "parking") => {
     setDraftFilters((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -291,7 +259,7 @@ export function DashboardTopBar({ filters, onApplyFilters }: DashboardTopBarProp
           setDraftFilters(nextFilters);
           if (onApplyFilters) onApplyFilters(nextFilters);
           setIsSearchExpanded(false);
-          setLocationSuggestions([]);
+          setIsTypingLocation(false);
           setLocationStatus(`Showing properties near ${detectedLocation}`);
         } catch {
           setLocationStatus("Unable to detect your location right now. Please try again.");
@@ -321,7 +289,7 @@ export function DashboardTopBar({ filters, onApplyFilters }: DashboardTopBarProp
   const applyFilters = () => {
     if (onApplyFilters) onApplyFilters(draftFilters);
     setIsSearchExpanded(false);
-    setLocationSuggestions([]);
+    setIsTypingLocation(false);
   };
 
   const handleAiSearch = async () => {
@@ -431,7 +399,11 @@ export function DashboardTopBar({ filters, onApplyFilters }: DashboardTopBarProp
                         type="text"
                         placeholder="Where do you want to live?"
                         value={draftFilters.location}
-                        onChange={(e) => setDraftFilters((prev) => ({ ...prev, location: e.target.value }))}
+                        onChange={(e) => {
+                          setIsTypingLocation(true);
+                          setIsSearchExpanded(true);
+                          setDraftFilters((prev) => ({ ...prev, location: e.target.value }));
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") {
                             e.preventDefault();
@@ -447,16 +419,16 @@ export function DashboardTopBar({ filters, onApplyFilters }: DashboardTopBarProp
 
                 {!aiMode && isSearchExpanded && (locationSuggestions.length > 0 || loadingSuggestions) && (
                   <div className="absolute left-0 right-0 top-full mt-2 z-50 bg-surface border border-border-custom rounded-xl shadow-lg overflow-hidden">
-                    {loadingSuggestions && (
+                    {loadingSuggestions && locationSuggestions.length === 0 && (
                       <div className="px-4 py-2.5 text-xs font-dm text-muted">Searching locations...</div>
                     )}
-                    {!loadingSuggestions && locationSuggestions.map((suggestion) => (
+                    {locationSuggestions.map((suggestion) => (
                       <button
                         key={suggestion}
                         onClick={(e) => {
                           e.stopPropagation();
                           setDraftFilters((prev) => ({ ...prev, location: suggestion }));
-                          setLocationSuggestions([]);
+                          setIsTypingLocation(false);
                         }}
                         className="block w-full text-left px-4 py-2.5 text-sm font-dm text-charcoal hover:bg-cream transition-colors"
                       >

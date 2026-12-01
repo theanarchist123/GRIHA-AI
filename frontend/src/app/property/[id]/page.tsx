@@ -361,6 +361,7 @@ export default function PropertyDetailPage() {
           <MoveInCostBreakdown propertyId={property.id} />
           <CommuteCalc 
             propertyAddress={property.address || property.locality} 
+            propertyLocality={property.locality}
             propertyCity={property.city} 
             selectedDestination={selectedDestination}
           />

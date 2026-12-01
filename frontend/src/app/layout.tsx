@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import { ClerkProvider } from "@clerk/nextjs";
 import "./globals.css";
+import { ServerWarmup } from "@/components/shared/ServerWarmup";
 
 export const metadata: Metadata = {
   title: "Griha AI - Find Your Home. Without the Headache.",
@@ -21,6 +22,7 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className="antialiased font-dm">
+        <ServerWarmup />
         <ClerkProvider>{children}</ClerkProvider>
       </body>
     </html>

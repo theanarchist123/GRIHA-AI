@@ -1,86 +1,161 @@
+import asyncio
 import json
 import math
-import traceback
-import asyncio
+import re
 from typing import List, Dict, Any, Tuple
 
 import httpx
-from config import settings
+from services.ai_client import generate_llm_text
+
+PHOTON_URL = "https://photon.komoot.io/api/"
+INDIA_BBOX = "68.1,6.5,97.4,35.7"
+HTTP_HEADERS = {"User-Agent": "griha-ai-locations/1.0"}
+
 
 def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    R = 6371.0 # Earth radius in km
+    R = 6371.0  # Earth radius in km
     dlat = math.radians(lat2 - lat1)
     dlon = math.radians(lon2 - lon1)
-    a = math.sin(dlat / 2)**2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2)**2
+    a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
     c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
     return R * c * 1000  # returns meters
-OLLAMA_API_KEY = settings.ollama_api_key or ""
+
 
 class NeighbourhoodChatAgent:
     def __init__(self):
         self.model = "nemotron-3-nano:30b"
+        self._geocode_cache: Dict[str, Tuple[float, float]] = {}
 
     async def _ollama_generate(self, prompt: str, format_json: bool = False) -> str:
-        """Helper to call Ollama Cloud API."""
-        payload = {
-            "model": self.model,
-            "messages": [{"role": "user", "content": prompt}],
-            "stream": False
-        }
-        if format_json:
-            payload["format"] = "json"
-            
-        async with httpx.AsyncClient(verify=True) as client:
-            resp = await client.post(
-                "https://ollama.com/api/chat",
-                json=payload,
-                headers={"Authorization": f"Bearer {OLLAMA_API_KEY}"},
-                timeout=60.0
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            return data.get("message", {}).get("content", "")
+        """Call Ollama when configured, otherwise fall back to Gemini."""
+        return await generate_llm_text(prompt, format_json=format_json, ollama_model=self.model)
 
-    async def geocode_address(self, address: str) -> Tuple[float, float]:
-        """Fetch lat/lng for a property address using Nominatim OpenStreetMap."""
-        # Simple fallback for Mumbai coordinates if geocoding fails
-        fallback = (19.0760, 72.8777)
-        url = "https://nominatim.openstreetmap.org/search"
-        params = {
-            "q": address,
-            "format": "json",
-            "limit": 1
-        }
-        headers = {"User-Agent": "GrihaAI/1.0"}
+    @staticmethod
+    def _clean_address_for_geocoding(address: str) -> str:
+        """Strip listing noise (e.g. '2 BHK Flat for Rent in ') and duplicate city tokens."""
+        cleaned = re.sub(
+            r"^\s*\d+\s*\+?\s*(?:bhk|rk)\s+(?:flat|apartment|house|villa|property)?\s*(?:for\s+(?:rent|sale)\s+)?(?:in|at|near)\s+",
+            "",
+            address or "",
+            flags=re.IGNORECASE,
+        )
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        parts = []
+        seen = set()
+        for p in cleaned.split(","):
+            token = p.strip()
+            if not token:
+                continue
+            key = token.lower()
+            if key not in seen:
+                seen.add(key)
+                parts.append(token)
+        return ", ".join(parts)
+
+    async def _photon_lookup(self, query: str) -> Tuple[float | None, float | None]:
+        """Geocode using Komoot Photon (OSM-based, no API key, works reliably from cloud IPs)."""
         try:
-            async with httpx.AsyncClient(verify=True) as client:
-                resp = await client.get(url, params=params, headers=headers, timeout=10.0)
+            async with httpx.AsyncClient(verify=True, timeout=8.0) as client:
+                resp = await client.get(
+                    PHOTON_URL,
+                    params={"q": query, "limit": 1, "bbox": INDIA_BBOX, "lang": "en"},
+                    headers=HTTP_HEADERS,
+                )
                 resp.raise_for_status()
-                data = resp.json()
-                if data and len(data) > 0:
-                    return float(data[0]["lat"]), float(data[0]["lon"])
+                features = resp.json().get("features") or []
+                if features:
+                    coords = features[0].get("geometry", {}).get("coordinates") or []
+                    if len(coords) >= 2:
+                        lon, lat = float(coords[0]), float(coords[1])
+                        return lat, lon
         except Exception as e:
-            print(f"[Geocode Error] {e}")
-            
-        # Try a simpler address (locality + city)
-        parts = [p.strip() for p in address.split(",") if p.strip()]
-        if len(parts) >= 2:
-            simpler_address = f"{parts[-2]}, {parts[-1]}"
-            params["q"] = simpler_address
-            try:
-                async with httpx.AsyncClient(verify=True) as client:
-                    resp = await client.get(url, params=params, headers=headers, timeout=10.0)
-                    resp.raise_for_status()
-                    data = resp.json()
-                    if data and len(data) > 0:
-                        return float(data[0]["lat"]), float(data[0]["lon"])
-            except Exception:
-                pass
+            print(f"[Photon Geocode Error] {query}: {e}")
+        return None, None
 
-        return fallback
+    async def _open_meteo_lookup(self, query: str) -> Tuple[float | None, float | None]:
+        """Fallback geocoder via Open-Meteo (free, no API key)."""
+        try:
+            name = query.split(",")[0].strip()
+            if not name:
+                return None, None
+            async with httpx.AsyncClient(verify=True, timeout=8.0) as client:
+                resp = await client.get(
+                    "https://geocoding-api.open-meteo.com/v1/search",
+                    params={"name": name, "count": 1, "countryCode": "IN"},
+                    headers=HTTP_HEADERS,
+                )
+                resp.raise_for_status()
+                results = resp.json().get("results") or []
+                if results:
+                    return float(results[0]["latitude"]), float(results[0]["longitude"])
+        except Exception as e:
+            print(f"[OpenMeteo Geocode Error] {query}: {e}")
+        return None, None
+
+    async def _nominatim_lookup(self, query: str) -> Tuple[float | None, float | None]:
+        """Geocode via Photon first, then Open-Meteo, avoiding Nominatim 629 blocks on cloud IPs."""
+        cache_key = query.strip().lower()
+        if cache_key in self._geocode_cache:
+            return self._geocode_cache[cache_key]
+
+        lat, lon = await self._photon_lookup(query)
+        if lat is None or lon is None:
+            lat, lon = await self._open_meteo_lookup(query)
+
+        if lat is not None and lon is not None:
+            self._geocode_cache[cache_key] = (lat, lon)
+            return lat, lon
+        return None, None
+
+    async def geocode_address(self, address: str, allow_fallback: bool = True) -> Tuple[float | None, float | None]:
+        """Fetch lat/lng for a property address using Photon/Open-Meteo."""
+        fallback = (19.0760, 72.8777)
+        cleaned = self._clean_address_for_geocoding(address)
+        if not cleaned:
+            return fallback if allow_fallback else (None, None)
+
+        lat, lon = await self._nominatim_lookup(cleaned)
+        if lat is not None and lon is not None:
+            return lat, lon
+
+        parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+        if len(parts) >= 2:
+            candidates = []
+            if len(parts) >= 3:
+                candidates.append(f"{parts[-2]}, {parts[-1]}")
+                candidates.append(f"{parts[0]}, {parts[-1]}")
+            elif allow_fallback:
+                candidates.append(f"{parts[-2]}, {parts[-1]}")
+
+            for candidate in candidates:
+                lat, lon = await self._nominatim_lookup(candidate)
+                if lat is not None and lon is not None:
+                    return lat, lon
+
+        return fallback if allow_fallback else (None, None)
+
+    @staticmethod
+    def _keyword_fallback_terms(query: str) -> List[str]:
+        q = (query or "").lower()
+        mapping = [
+            (["school", "college", "university", "education"], ["school", "college"]),
+            (["hospital", "clinic", "doctor", "medical", "pharmacy"], ["hospital", "clinic", "pharmacy"]),
+            (["metro", "train", "railway", "station", "transit", "bus"], ["metro station", "railway station"]),
+            (["park", "garden", "jogging", "green"], ["park", "garden"]),
+            (["restaurant", "food", "cafe", "coffee", "dining"], ["restaurant", "cafe"]),
+            (["mall", "shopping", "market", "grocery", "supermarket"], ["supermarket", "mall"]),
+            (["hotel", "stay", "lodge"], ["hotel"]),
+            (["gym", "fitness"], ["gym"]),
+            (["bank", "atm"], ["bank", "atm"]),
+        ]
+        matched: List[str] = []
+        for keywords, terms in mapping:
+            if any(k in q for k in keywords):
+                matched.extend(terms)
+        return list(dict.fromkeys(matched)) or ["supermarket", "metro station", "hospital"]
 
     async def extract_search_terms(self, query: str) -> List[str]:
-        """Uses Ollama to convert a user question into place search terms."""
+        """Convert a user question into place search terms via LLM with keyword fallback."""
         prompt = f"""
 You are converting a user's question about a neighbourhood into search terms for finding nearby places.
 User Query: "{query}"
@@ -108,93 +183,119 @@ Return ONLY the JSON array, no markdown, no explanation.
                 if raw.startswith("json"):
                     raw = raw[4:].strip()
             terms = json.loads(raw)
-            if isinstance(terms, list):
+            if isinstance(terms, list) and terms:
                 return [str(t) for t in terms]
         except Exception as e:
             print(f"[Search Term Extract Error] {e}")
-        return ["supermarket"]  # default fallback
+        return self._keyword_fallback_terms(query)
 
-    async def fetch_nearby_places(self, lat: float, lng: float, search_terms: List[str], radius: int = 1500) -> List[Dict]:
-        """Fetch POIs using Nominatim search API (much more reliable than Overpass)."""
-        offset = radius / 111000.0
-        south, north = lat - offset, lat + offset
-        west, east = lng - offset, lng + offset
+    _OSM_TAG_MAP = {
+        "school": "amenity:school",
+        "college": "amenity:college",
+        "university": "amenity:university",
+        "hospital": "amenity:hospital",
+        "clinic": "amenity:clinic",
+        "pharmacy": "amenity:pharmacy",
+        "metro station": "railway:station",
+        "train station": "railway:station",
+        "railway station": "railway:station",
+        "hotel": "tourism:hotel",
+        "supermarket": "shop:supermarket",
+        "mall": "shop:mall",
+        "park": "leisure:park",
+        "garden": "leisure:garden",
+        "restaurant": "amenity:restaurant",
+        "cafe": "amenity:cafe",
+        "gym": "leisure:fitness_centre",
+        "bank": "amenity:bank",
+        "atm": "amenity:atm",
+    }
 
-        all_results = []
-        async with httpx.AsyncClient(verify=True) as client:
-            for term in search_terms:
-                try:
-                    resp = await client.get(
-                        "https://nominatim.openstreetmap.org/search",
-                        params={
-                            "q": term,
-                            "format": "json",
-                            "limit": 5,
-                            "viewbox": f"{west},{north},{east},{south}",
-                            "bounded": 1,
-                        },
-                        headers={"User-Agent": "GrihaAI/1.0 (contact@griha.ai)"},
-                        timeout=10.0
-                    )
-                    resp.raise_for_status()
-                    places = resp.json()
-                    
-                    for place in places:
-                        pt_lat = float(place.get("lat", 0))
-                        pt_lng = float(place.get("lon", 0))
-                        if not pt_lat or not pt_lng:
-                            continue
-                        
-                        display = place.get("display_name", "Unnamed")
-                        name = display.split(",")[0].strip()  # First part is the place name
-                        distance_m = int(haversine(lat, lng, pt_lat, pt_lng))
-                        
-                        all_results.append({
-                            "name": name,
-                            "lat": pt_lat,
-                            "lng": pt_lng,
-                            "distance_m": distance_m,
-                            "tags": {"type": term}
-                        })
-                    
-                    # Nominatim rate limit: 1 request per second
-                    await asyncio.sleep(1.1)
-                    
-                except Exception as e:
-                    print(f"[Nominatim Search Error] {term}: {e}")
+    async def fetch_nearby_places(self, lat: float, lng: float, search_terms: List[str], radius: int = 2000) -> List[Dict]:
+        """Fetch nearby POIs concurrently using Photon with bbox + osm_tag filtering."""
+        max_dist = max(radius, 3500)
+        offset = max_dist / 111000.0
+        bbox = f"{lng - offset},{lat - offset},{lng + offset},{lat + offset}"
+
+        async def _query_photon(client: httpx.AsyncClient, term: str, osm_tag: str | None) -> List[Dict]:
+            params: Dict[str, Any] = {
+                "q": term,
+                "bbox": bbox,
+                "lat": lat,
+                "lon": lng,
+                "limit": 6,
+                "lang": "en",
+            }
+            if osm_tag:
+                params["osm_tag"] = osm_tag
+            resp = await client.get(PHOTON_URL, params=params, headers=HTTP_HEADERS, timeout=8.0)
+            resp.raise_for_status()
+            items: List[Dict] = []
+            for feat in resp.json().get("features") or []:
+                coords = feat.get("geometry", {}).get("coordinates") or []
+                if len(coords) < 2:
                     continue
+                pt_lng, pt_lat = float(coords[0]), float(coords[1])
+                distance_m = int(haversine(lat, lng, pt_lat, pt_lng))
+                if distance_m > max_dist:
+                    continue
+                props = feat.get("properties", {}) or {}
+                name = (props.get("name") or props.get("street") or "").strip()
+                if not name:
+                    continue
+                items.append({
+                    "name": name,
+                    "lat": pt_lat,
+                    "lng": pt_lng,
+                    "distance_m": distance_m,
+                    "tags": {"type": term},
+                })
+            return items
 
-        # Sort by distance
+        async def _search_term(client: httpx.AsyncClient, term: str) -> List[Dict]:
+            try:
+                osm_tag = self._OSM_TAG_MAP.get(term.lower().strip())
+                items = await _query_photon(client, term, osm_tag)
+                if not items and osm_tag:
+                    items = await _query_photon(client, term, None)
+                return items
+            except Exception as e:
+                print(f"[Photon POI Error] {term}: {e}")
+                return []
+
+        async with httpx.AsyncClient(verify=True) as client:
+            batches = await asyncio.gather(*[_search_term(client, t) for t in search_terms[:6]])
+
+        all_results = [item for batch in batches for item in batch]
         all_results.sort(key=lambda x: x["distance_m"])
 
-        # Deduplicate by name
         seen = set()
         filtered = []
         for r in all_results:
-            if r["name"] not in seen:
-                seen.add(r["name"])
+            key = r["name"].lower()
+            if key not in seen:
+                seen.add(key)
                 filtered.append(r)
 
         return filtered[:10]
 
     async def chat(self, property_id: str, property_address: str, property_title: str, query: str) -> Dict[str, Any]:
-        """Full pipeline: Geocode -> Extract Intent -> Nominatim Search -> Ollama Format."""
+        """Full pipeline: Geocode -> Extract Intent -> Photon POI Search -> LLM Format."""
         lat, lng = await self.geocode_address(property_address)
-        
+
         search_terms = await self.extract_search_terms(query)
         pois = await self.fetch_nearby_places(lat, lng, search_terms)
-        
-        # Format a conversational response
+
         poi_summary = ""
         for p in pois:
             poi_summary += f"- {p['name']} (Distance: {p['distance_m']}m)\n"
-            
+
         prompt = f"""
 You are a helpful real estate assistant (Griha AI).
 The user asked: "{query}" about the property at "{property_title}" ({property_address}).
 
 I searched the map and found these nearby places:
-{poi_summary if poi_summary else "None found within 3km."}
+{poi_summary if poi_summary else "None found within 3.5km."}
 
 Respond to the user naturally and concisely. Highlight the closest or most relevant options.
 If no places were found, politely state that. Don't mention OpenStreetMap or Overpass API.
@@ -204,11 +305,15 @@ Limit response to 2-3 short paragraphs.
         try:
             answer = await self._ollama_generate(prompt)
         except Exception as e:
-            print(f"[Ollama Chat Error] {e}")
-            answer = f"I found {len(pois)} places nearby based on your query."
-            
+            print(f"[LLM Chat Error] {e}")
+            if pois:
+                top = ", ".join(f"{p['name']} ({p['distance_m']}m)" for p in pois[:3])
+                answer = f"Here are the closest places matching your query near {property_title}: {top}."
+            else:
+                answer = f"I couldn't find matching places within 3.5 km of {property_title}. Try asking about schools, hospitals, metro stations, or supermarkets."
+
         return {
             "answer": answer,
             "property_center": {"lat": lat, "lng": lng, "address": property_address},
-            "markers": pois
+            "markers": pois,
         }

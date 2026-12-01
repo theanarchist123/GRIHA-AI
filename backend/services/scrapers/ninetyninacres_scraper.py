@@ -57,9 +57,11 @@ class NinetyNineAcresScraper(BaseScraper):
                 used_url = url
                 break
             html = None
+            if self._waf_blocked:
+                break
 
-        # Phase 2: If ALL httpx attempts failed, try Playwright ONCE with best URL
-        if not html:
+        # Phase 2: If ALL httpx attempts failed, try Playwright ONCE with best URL (if installed)
+        if not html and self.has_playwright():
             best_url = urls[0]
             print(f"  [99acres] All httpx failed, trying Playwright once: {best_url}")
             html = await self._fetch_page_playwright(best_url, timeout=15.0)
@@ -69,7 +71,7 @@ class NinetyNineAcresScraper(BaseScraper):
                 html = None
 
         if not html:
-            print("  [99acres] No valid HTML from any URL pattern")
+            print("  [99acres] Unavailable (blocked or no listings found)")
             return []
 
         soup = BeautifulSoup(html, "lxml")
