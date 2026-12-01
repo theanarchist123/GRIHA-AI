@@ -1,8 +1,7 @@
 "use client";
-// Force webpack recompile
 
 import { useState, useEffect } from "react";
-import { Map, Car, Train, Loader2, ArrowRight } from "lucide-react";
+import { Map, Car, Train, Loader2, ExternalLink } from "lucide-react";
 
 import type { SelectedMarkerTarget } from "./MapInner";
 
@@ -18,7 +17,7 @@ export function CommuteCalc({ propertyAddress, propertyLocality, propertyCity, s
     ? selectedDestination
     : selectedDestination?.name || "";
   const [destination, setDestination] = useState(initialDestName);
-  const [markerCoords, setMarkerCoords] = useState<{ lat?: number; lng?: number; originLat?: number; originLng?: number } | null>(null);
+  const [markerCoords, setMarkerCoords] = useState<{ lat?: number; lng?: number } | null>(null);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
@@ -31,13 +30,10 @@ export function CommuteCalc({ propertyAddress, propertyLocality, propertyCity, s
       setMarkerCoords(null);
     } else {
       setDestination(selectedDestination.name);
-      setMarkerCoords({
-        lat: selectedDestination.lat,
-        lng: selectedDestination.lng,
-        originLat: selectedDestination.originLat,
-        originLng: selectedDestination.originLng,
-      });
+      setMarkerCoords({ lat: selectedDestination.lat, lng: selectedDestination.lng });
     }
+    setResult(null);
+    setError(null);
   }, [selectedDestination]);
 
   const calculateCommute = async () => {
@@ -57,13 +53,10 @@ export function CommuteCalc({ propertyAddress, propertyLocality, propertyCity, s
         destination: destination.trim(),
       });
       if (propertyCity) params.set("city", propertyCity);
+      if (propertyLocality) params.set("locality", propertyLocality);
       if (markerCoords && typeof markerCoords.lat === "number" && typeof markerCoords.lng === "number") {
         params.set("dest_lat", String(markerCoords.lat));
         params.set("dest_lon", String(markerCoords.lng));
-      }
-      if (markerCoords && typeof markerCoords.originLat === "number" && typeof markerCoords.originLng === "number") {
-        params.set("orig_lat", String(markerCoords.originLat));
-        params.set("orig_lon", String(markerCoords.originLng));
       }
 
       const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/properties/commute/calculate?${params.toString()}`);
@@ -99,9 +92,12 @@ export function CommuteCalc({ propertyAddress, propertyLocality, propertyCity, s
             onChange={(e) => {
               setDestination(e.target.value);
               setMarkerCoords(null);
+              // Old figures must not sit next to a different destination.
+              setResult(null);
+              setError(null);
             }}
             onKeyDown={(e) => e.key === "Enter" && calculateCommute()}
-            placeholder="e.g. Cyber City or MG Road"
+            placeholder="e.g. Bandra Kurla Complex or MG Road"
             className="flex-1 px-4 py-2.5 bg-cream border border-border-custom rounded-xl text-sm font-dm focus:outline-none focus:border-forest"
           />
           <button 
@@ -116,23 +112,61 @@ export function CommuteCalc({ propertyAddress, propertyLocality, propertyCity, s
       </div>
 
       {result && (
-        <div className="grid grid-cols-2 gap-4">
+        <div className="space-y-3">
+          {/* Show what was actually measured, so a wrong match is easy to spot. */}
+          <dl className="text-xs font-dm text-muted space-y-1">
+            <div>
+              <dt className="inline font-semibold">From: </dt>
+              <dd className="inline">
+                {result.origin?.label}
+                {result.origin?.precision === "locality" && " (area only: this building isn't on the map)"}
+              </dd>
+            </div>
+            <div>
+              <dt className="inline font-semibold">To: </dt>
+              <dd className="inline">{result.destination?.label}</dd>
+            </div>
+          </dl>
+          {result.destination?.matched_by === "ai" && (
+            <p className="text-xs font-dm text-charcoal bg-warm-gold/10 border border-warm-gold/30 rounded-lg px-3 py-2">
+              AI helped rephrase your search. Check that the place above is the one you meant.
+            </p>
+          )}
+
           <div className="bg-cream rounded-xl p-4 border border-border-custom">
             <div className="flex items-center gap-2 mb-2 text-charcoal">
               <Car className="w-4 h-4" />
               <span className="text-sm font-dm font-bold">Driving</span>
             </div>
-            <p className="text-2xl font-playfair text-forest">{result.driving.duration_mins} min</p>
-            <p className="text-xs font-dm text-muted mt-1">{result.driving.distance_km} km away</p>
+            {result.driving ? (
+              <>
+                <p className="text-2xl font-playfair text-forest">{result.driving.distance_km} km</p>
+                <p className="text-xs font-dm text-muted mt-1">
+                  About {result.driving.duration_mins} min without traffic. Expect longer at busy times.
+                </p>
+              </>
+            ) : (
+              <p className="text-sm font-dm text-muted">The route service is unavailable right now.</p>
+            )}
           </div>
-          
-          <div className="bg-cream rounded-xl p-4 border border-border-custom">
-            <div className="flex items-center gap-2 mb-2 text-charcoal">
-              <Train className="w-4 h-4" />
-              <span className="text-sm font-dm font-bold">Transit</span>
-            </div>
-            <p className="text-2xl font-playfair text-forest">{result.transit.duration_mins} min</p>
-            <p className="text-xs font-dm text-muted mt-1">Includes approx. walking time</p>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {[
+              { href: result.links?.driving, label: "Live traffic", Icon: Car },
+              { href: result.links?.transit, label: "Public transit", Icon: Train },
+            ].map(({ href, label, Icon }) =>
+              href ? (
+                <a
+                  key={label}
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex items-center justify-center gap-2 rounded-xl border border-border-custom px-3 py-2.5 text-sm font-dm font-semibold text-charcoal hover:bg-cream transition-colors"
+                >
+                  <Icon className="w-4 h-4" /> {label} on Google Maps <ExternalLink className="w-3 h-3" />
+                </a>
+              ) : null
+            )}
           </div>
         </div>
       )}

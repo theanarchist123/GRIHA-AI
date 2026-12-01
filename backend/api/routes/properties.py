@@ -1,5 +1,6 @@
 import re
 import asyncio
+from urllib.parse import urlencode
 from datetime import datetime, timezone, timedelta
 from typing import Optional
 
@@ -448,99 +449,74 @@ async def get_investment_analytics(property_id: str):
         }
     }
 
-from services.neighbourhood_chat_agent import NeighbourhoodChatAgent
+from services.neighbourhood_chat_agent import CITY_FALLBACK_COORDS, NeighbourhoodChatAgent
+from services.geocoder import MapUnavailable, Place, find_destination, find_property
+from services.routing import driving_route
 chat_agent = NeighbourhoodChatAgent()
 
-import httpx
 
 @router.get("/commute/calculate")
 async def calculate_commute(
     origin: str,
     destination: str,
     city: Optional[str] = None,
-    orig_lat: Optional[float] = None,
-    orig_lon: Optional[float] = None,
+    locality: Optional[str] = None,
     dest_lat: Optional[float] = None,
     dest_lon: Optional[float] = None,
 ):
-    """Calculate commute using strict Photon geocoding (with optional pre-resolved coords) and OSRM road routing."""
-    if orig_lat is None or orig_lon is None:
-        orig_lat, orig_lon = await chat_agent.geocode_address(
-            origin,
-            allow_fallback=False,
-            fallback_city=city,
-        )
-    if orig_lat is None or orig_lon is None:
-        return {"status": "error", "message": "Could not geocode property origin location"}
+    """
+    Road distance and drive time between a property and a destination. Only reports values
+    that come from map and routing data; it has no live traffic or public transit data.
+    """
+    destination = destination.strip()
+    parts = [p.strip() for p in chat_agent._clean_address_for_geocoding(origin).split(",") if p.strip()]
+    city = (city or "").strip() or (parts[-1] if parts else None)
+    others = [p for p in parts if p.lower() != (city or "").lower()]
+    locality = (locality or "").strip() or (others[-1] if others else None)
+    name = others[0] if others and others[0].lower() != (locality or "").lower() else None
 
-    dest_clean = destination.strip()
-    if dest_lat is None or dest_lon is None:
-        if city and city.strip() and city.strip().lower() not in dest_clean.lower():
-            dest_lat, dest_lon = await chat_agent.geocode_address(
-                f"{dest_clean}, {city.strip()}",
-                allow_fallback=False,
-                bias_lat=orig_lat,
-                bias_lon=orig_lon,
-                fallback_city=city,
-            )
-        if dest_lat is None or dest_lon is None:
-            dest_lat, dest_lon = await chat_agent.geocode_address(
-                dest_clean,
-                allow_fallback=False,
-                bias_lat=orig_lat,
-                bias_lon=orig_lon,
-                fallback_city=city,
-            )
+    unavailable = {"status": "error", "message": "Map search isn't responding right now. Please try again in a moment."}
+    try:
+        home, precision = await find_property(name, locality, city, near=CITY_FALLBACK_COORDS.get((city or "").lower()))
+    except MapUnavailable:
+        return unavailable
+    if not home:
+        return {"status": "error", "message": "This property's location could not be found on the map."}
 
-    if dest_lat is None or dest_lon is None:
+    picked_on_map = dest_lat is not None and dest_lon is not None
+    if picked_on_map:
+        target = Place(dest_lat, dest_lon, destination)
+    else:
+        try:
+            target = await find_destination(destination, near=(home.lat, home.lon), city=city)
+        except MapUnavailable:
+            return unavailable
+    if not target:
         return {
             "status": "error",
-            "message": f"Could not find '{dest_clean}'. Try a more specific landmark, locality, or city name.",
+            "message": f"Couldn't find '{destination}' on the map. Try a building, landmark or area name, like 'Bandra Kurla Complex'.",
         }
 
-    # Get route from OSRM with haversine road-factor fallback
-    from services.neighbourhood_chat_agent import haversine
+    route = await driving_route(home, target)
 
-    duration_sec: float | None = None
-    distance_m: float | None = None
-    try:
-        async with httpx.AsyncClient(verify=True, timeout=10.0) as client:
-            osrm_url = (
-                f"https://router.project-osrm.org/route/v1/driving/"
-                f"{orig_lon},{orig_lat};{dest_lon},{dest_lat}?overview=false"
-            )
-            route_res = await client.get(osrm_url, headers={"User-Agent": "GrihaAI/1.0"})
-            route_data = route_res.json()
-
-            if route_data.get("code") == "Ok" and route_data.get("routes"):
-                duration_sec = float(route_data["routes"][0]["duration"])
-                distance_m = float(route_data["routes"][0]["distance"])
-    except Exception as e:
-        print(f"Commute OSRM error (using haversine road estimate): {e}")
-
-    if distance_m is None or duration_sec is None:
-        straight_m = haversine(orig_lat, orig_lon, dest_lat, dest_lon)
-        distance_m = straight_m * 1.35  # Indian urban road detour factor
-        # Average urban driving speed ~26 km/h
-        duration_sec = (distance_m / 1000.0) / 26.0 * 3600.0
-
-    driving_mins = max(1, round(duration_sec / 60)) if distance_m > 50 else 0
-    distance_km = round(distance_m / 1000, 1)
-
-    if distance_m <= 1200:
-        transit_mins = max(1, round(distance_m / 80))  # walking (~4.8 km/h)
-    else:
-        transit_mins = max(driving_mins, round((distance_km / 22.0) * 60 + 8))
+    # Google Maps has the live traffic and transit data this app lacks.
+    link_params = {
+        "api": "1",
+        "origin": ", ".join(parts) or origin,
+        "destination": f"{dest_lat},{dest_lon}" if picked_on_map else ", ".join(filter(None, [
+            destination, None if city and city.lower() in destination.lower() else city
+        ])),
+    }
 
     return {
         "status": "success",
         "data": {
-            "driving": {
-                "duration_mins": driving_mins,
-                "distance_km": distance_km,
-            },
-            "transit": {
-                "duration_mins": transit_mins,
+            "driving": route,
+            "origin": {"label": home.label, "precision": precision},
+            "destination": {"label": target.label, "matched_by": target.matched_by},
+            "links": {
+                mode: "https://www.google.com/maps/dir/?" + urlencode({**link_params, "travelmode": mode})
+                for mode in ("driving", "transit")
             },
         },
     }
