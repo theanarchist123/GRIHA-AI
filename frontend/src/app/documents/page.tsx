@@ -4,7 +4,6 @@ import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { useUser } from "@clerk/nextjs";
 import { motion } from "framer-motion";
-import { upload } from "@vercel/blob/client";
 import {
   Search, FileText, Upload, Eye, Download, Share2, File, Image,
   MessageSquare, Scale, Loader2, AlertTriangle, ShieldCheck, XCircle,
@@ -48,6 +47,7 @@ export default function DocumentsPage() {
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
   const [searchQuery, setSearchQuery] = useState("");
   const [aiAnswer, setAiAnswer] = useState("");
   const [askingAI, setAskingAI] = useState(false);
@@ -93,15 +93,16 @@ export default function DocumentsPage() {
   }
 
   async function uploadFile(file: File) {
+    setUploadError("");
+    if (file.size > 10 * 1024 * 1024) {
+      setUploadError("That file is larger than 10 MB. Please upload a smaller one.");
+      return;
+    }
     setUploading(true);
     try {
-      const blob = await upload(file.name, file, {
-        access: "public",
-        handleUploadUrl: "/api/blob/upload",
-      });
-
+      // Sent straight to the backend, so no public file link is created.
       const formData = new FormData();
-      formData.append("blob_url", blob.url);
+      formData.append("file", file);
       formData.append("filename", file.name);
       formData.append("document_type", guessDocType(file.name));
       if (user?.id) {
@@ -112,13 +113,15 @@ export default function DocumentsPage() {
         method: "POST",
         body: formData,
       });
-      const json = await res.json();
-      if (json.status === "success") {
-        // Refresh the list
-        await fetchDocuments();
+      const json = await res.json().catch(() => null);
+      if (!res.ok || json?.status !== "success") {
+        throw new Error(`Upload failed (${res.status})`);
       }
+      // Refresh the list
+      await fetchDocuments();
     } catch (err) {
       console.error("Upload failed:", err);
+      setUploadError("The upload failed. Please try again in a moment.");
     } finally {
       setUploading(false);
     }
@@ -165,6 +168,7 @@ export default function DocumentsPage() {
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (files?.[0]) uploadFile(files[0]);
+    e.target.value = "";
   };
 
   // Group by category
@@ -354,6 +358,10 @@ export default function DocumentsPage() {
             </label>
           </div>
           
+          {uploadError && (
+            <p role="alert" className="mt-3 text-sm font-dm text-danger text-center">{uploadError}</p>
+          )}
+
           {/* Templates Section */}
           {!loading && templates.length > 0 && (
             <div className="mt-12">
