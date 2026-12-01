@@ -59,16 +59,27 @@ async def get_nearby_amenities(property_id: str):
         raise HTTPException(404, "Property not found")
         
     address = prop.address if prop.address else f"{prop.locality}, {prop.city}"
-    
+
     try:
-        lat, lng = await chat_agent.geocode_address(address)
-        
+        lat, lng = await chat_agent.geocode_address(
+            address,
+            allow_fallback=False,
+            fallback_city=prop.city,
+        )
+        if lat is None or lng is None:
+            locality_addr = ", ".join(p for p in [prop.locality, prop.city] if p)
+            lat, lng = await chat_agent.geocode_address(
+                locality_addr,
+                allow_fallback=True,
+                fallback_city=prop.city,
+            )
+
         categories = {
-            "school": ["school", "college", "university"],
-            "hospital": ["hospital", "clinic", "pharmacy"],
-            "metro": ["metro station", "train station"],
+            "school": ["school"],
+            "hospital": ["hospital"],
+            "metro": ["metro station"],
             "hotel": ["hotel"],
-            "supermarket": ["supermarket", "mall"]
+            "supermarket": ["supermarket"],
         }
 
         async def _fetch_cat(cat: str, terms: list[str]):

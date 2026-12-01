@@ -11,7 +11,7 @@ async def generate_llm_text(
     prompt: str,
     format_json: bool = False,
     ollama_model: str = "nemotron-3-nano:30b",
-    gemini_model: str = "gemini-2.5-flash",
+    gemini_model: str = "gemini-3.5-flash",
 ) -> str:
     ollama_key = (settings.ollama_api_key or "").strip()
     if ollama_key:

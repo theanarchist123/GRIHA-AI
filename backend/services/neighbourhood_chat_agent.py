@@ -8,8 +8,29 @@ import httpx
 from services.ai_client import generate_llm_text
 
 PHOTON_URL = "https://photon.komoot.io/api/"
+NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
 INDIA_BBOX = "68.1,6.5,97.4,35.7"
 HTTP_HEADERS = {"User-Agent": "griha-ai-locations/1.0"}
+
+CITY_FALLBACK_COORDS: Dict[str, Tuple[float, float]] = {
+    "pune": (18.5204, 73.8567),
+    "mumbai": (19.0760, 72.8777),
+    "bangalore": (12.9716, 77.5946),
+    "bengaluru": (12.9716, 77.5946),
+    "delhi": (28.6139, 77.2090),
+    "new delhi": (28.6139, 77.2090),
+    "hyderabad": (17.3850, 78.4867),
+    "chennai": (13.0827, 80.2707),
+    "gurgaon": (28.4595, 77.0266),
+    "gurugram": (28.4595, 77.0266),
+    "noida": (28.5355, 77.3910),
+    "kolkata": (22.5726, 88.3639),
+    "thane": (19.2183, 72.9781),
+    "navi mumbai": (19.0330, 73.0297),
+    "ahmedabad": (23.0225, 72.5714),
+    "pimpri": (18.6298, 73.7997),
+    "chinchwad": (18.6298, 73.7997),
+}
 
 
 def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -25,6 +46,7 @@ class NeighbourhoodChatAgent:
     def __init__(self):
         self.model = "nemotron-3-nano:30b"
         self._geocode_cache: Dict[str, Tuple[float, float]] = {}
+        self._amenities_cache: Dict[str, List[Dict]] = {}
 
     async def _ollama_generate(self, prompt: str, format_json: bool = False) -> str:
         """Call Ollama when configured, otherwise fall back to Gemini."""
@@ -34,12 +56,12 @@ class NeighbourhoodChatAgent:
     def _clean_address_for_geocoding(address: str) -> str:
         """Strip listing noise (e.g. '2 BHK Flat for Rent in ') and duplicate city tokens."""
         cleaned = re.sub(
-            r"^\s*\d+\s*\+?\s*(?:bhk|rk)\s+(?:flat|apartment|house|villa|property)?\s*(?:for\s+(?:rent|sale)\s+)?(?:in|at|near)\s+",
+            r"^\s*(?:\d+\s*\+?\s*(?:bhk|rk)\s+)?(?:flat|flats|apartment|apartments|house|villa|studio|property|room|home)s?\s+(?:for\s+(?:rent|sale)\s+)?(?:in|at|near|of)\s+",
             "",
             address or "",
             flags=re.IGNORECASE,
         )
-        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,.-")
         parts = []
         seen = set()
         for p in cleaned.split(","):
@@ -51,6 +73,14 @@ class NeighbourhoodChatAgent:
                 seen.add(key)
                 parts.append(token)
         return ", ".join(parts)
+
+    @staticmethod
+    def _resolve_city_fallback(address: str, fallback_city: str | None = None) -> Tuple[float, float]:
+        haystack = f"{address or ''} {fallback_city or ''}".lower()
+        for city_key, coords in CITY_FALLBACK_COORDS.items():
+            if city_key in haystack:
+                return coords
+        return (19.0760, 72.8777)
 
     async def _photon_lookup(
         self, query: str, bias_lat: float | None = None, bias_lon: float | None = None
@@ -75,35 +105,102 @@ class NeighbourhoodChatAgent:
         return None, None
 
     async def _open_meteo_lookup(self, query: str) -> Tuple[float | None, float | None]:
-        """Fallback geocoder via Open-Meteo (free, no API key)."""
+        """Fallback geocoder via Open-Meteo (free, no API key) checking locality/city parts."""
+        parts = [p.strip() for p in (query or "").split(",") if p.strip()]
+        if not parts:
+            return None, None
+        async with httpx.AsyncClient(verify=True, timeout=8.0) as client:
+            for candidate in parts:
+                try:
+                    resp = await client.get(
+                        "https://geocoding-api.open-meteo.com/v1/search",
+                        params={"name": candidate, "count": 1, "countryCode": "IN"},
+                        headers=HTTP_HEADERS,
+                    )
+                    resp.raise_for_status()
+                    results = resp.json().get("results") or []
+                    if results:
+                        return float(results[0]["latitude"]), float(results[0]["longitude"])
+                except Exception as e:
+                    print(f"[OpenMeteo Geocode Error] {candidate}: {e}")
+        return None, None
+
+    async def _nominatim_direct_lookup(self, query: str) -> Tuple[float | None, float | None]:
+        """Direct Nominatim fallback if Photon & Open-Meteo both miss."""
         try:
-            name = query.split(",")[0].strip()
-            if not name:
-                return None, None
-            async with httpx.AsyncClient(verify=True, timeout=8.0) as client:
+            async with httpx.AsyncClient(verify=True, timeout=6.0) as client:
                 resp = await client.get(
-                    "https://geocoding-api.open-meteo.com/v1/search",
-                    params={"name": name, "count": 1, "countryCode": "IN"},
+                    NOMINATIM_URL,
+                    params={"q": query, "format": "json", "limit": 1, "countrycodes": "in"},
                     headers=HTTP_HEADERS,
                 )
-                resp.raise_for_status()
-                results = resp.json().get("results") or []
-                if results:
-                    return float(results[0]["latitude"]), float(results[0]["longitude"])
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if data and len(data) > 0:
+                        return float(data[0]["lat"]), float(data[0]["lon"])
+        except Exception:
+            pass
+        return None, None
+
+    async def _gemini_geocode(
+        self,
+        query: str,
+        bias_lat: float | None = None,
+        bias_lon: float | None = None,
+        fallback_city: str | None = None,
+    ) -> Tuple[float | None, float | None]:
+        """Use Gemini to resolve Indian landmarks, societies, or addresses to lat/lon."""
+        bias_hint = (
+            f" Near coordinates ({bias_lat:.4f}, {bias_lon:.4f})."
+            if bias_lat is not None and bias_lon is not None
+            else ""
+        )
+        city_hint = f" City context: {fallback_city}." if fallback_city else ""
+        prompt = (
+            f"Return the exact latitude and longitude in India for this place or landmark: \"{query}\".{city_hint}{bias_hint} "
+            "Respond ONLY with valid JSON: {\"lat\": <float or null>, \"lon\": <float or null>}. "
+            "If you do not know the place at all, return {\"lat\": null, \"lon\": null}."
+        )
+        try:
+            raw = await self._ollama_generate(prompt, format_json=True)
+            raw = raw.strip()
+            if raw.startswith("```"):
+                raw = raw.split("\n", 1)[1] if "\n" in raw else raw
+                if raw.endswith("```"):
+                    raw = raw[:-3]
+                raw = raw.strip()
+                if raw.startswith("json"):
+                    raw = raw[4:].strip()
+            parsed = json.loads(raw)
+            lat = parsed.get("lat")
+            lon = parsed.get("lon")
+            if lat is not None and lon is not None:
+                lat_f, lon_f = float(lat), float(lon)
+                if 6.0 <= lat_f <= 37.5 and 67.0 <= lon_f <= 98.0:
+                    return lat_f, lon_f
         except Exception as e:
-            print(f"[OpenMeteo Geocode Error] {query}: {e}")
+            print(f"[Gemini Geocode Error] {query}: {e}")
         return None, None
 
     async def _nominatim_lookup(
-        self, query: str, bias_lat: float | None = None, bias_lon: float | None = None
+        self,
+        query: str,
+        bias_lat: float | None = None,
+        bias_lon: float | None = None,
+        fallback_city: str | None = None,
+        use_llm: bool = False,
     ) -> Tuple[float | None, float | None]:
-        """Geocode via Photon first, then Open-Meteo, avoiding Nominatim 629 blocks on cloud IPs."""
+        """Geocode via Photon -> Nominatim -> Open-Meteo -> optional Gemini."""
         bias_key = f"@{round(bias_lat, 2)},{round(bias_lon, 2)}" if bias_lat is not None and bias_lon is not None else ""
         cache_key = f"{query.strip().lower()}{bias_key}"
         if cache_key in self._geocode_cache:
             return self._geocode_cache[cache_key]
 
         lat, lon = await self._photon_lookup(query, bias_lat=bias_lat, bias_lon=bias_lon)
+        if lat is None or lon is None:
+            lat, lon = await self._nominatim_direct_lookup(query)
+        if (lat is None or lon is None) and use_llm:
+            lat, lon = await self._gemini_geocode(query, bias_lat=bias_lat, bias_lon=bias_lon, fallback_city=fallback_city)
         if lat is None or lon is None:
             lat, lon = await self._open_meteo_lookup(query)
 
@@ -118,14 +215,16 @@ class NeighbourhoodChatAgent:
         allow_fallback: bool = True,
         bias_lat: float | None = None,
         bias_lon: float | None = None,
+        fallback_city: str | None = None,
     ) -> Tuple[float | None, float | None]:
-        """Fetch lat/lng for a property address using Photon/Open-Meteo."""
-        fallback = (19.0760, 72.8777)
+        """Fetch lat/lng for a property address using Photon, Nominatim, Gemini, and Open-Meteo."""
         cleaned = self._clean_address_for_geocoding(address)
         if not cleaned:
-            return fallback if allow_fallback else (None, None)
+            return self._resolve_city_fallback(address, fallback_city) if allow_fallback else (None, None)
 
-        lat, lon = await self._nominatim_lookup(cleaned, bias_lat=bias_lat, bias_lon=bias_lon)
+        lat, lon = await self._nominatim_lookup(
+            cleaned, bias_lat=bias_lat, bias_lon=bias_lon, fallback_city=fallback_city, use_llm=False
+        )
         if lat is not None and lon is not None:
             return lat, lon
 
@@ -139,11 +238,23 @@ class NeighbourhoodChatAgent:
                 candidates.append(f"{parts[-2]}, {parts[-1]}")
 
             for candidate in candidates:
-                lat, lon = await self._nominatim_lookup(candidate, bias_lat=bias_lat, bias_lon=bias_lon)
+                lat, lon = await self._nominatim_lookup(
+                    candidate, bias_lat=bias_lat, bias_lon=bias_lon, fallback_city=fallback_city, use_llm=False
+                )
                 if lat is not None and lon is not None:
                     return lat, lon
 
-        return fallback if allow_fallback else (None, None)
+        # Try Gemini resolution on the cleaned query before giving up / falling back to city coords
+        lat, lon = await self._gemini_geocode(
+            cleaned, bias_lat=bias_lat, bias_lon=bias_lon, fallback_city=fallback_city
+        )
+        if lat is not None and lon is not None:
+            self._geocode_cache[cleaned.strip().lower()] = (lat, lon)
+            return lat, lon
+
+        if allow_fallback:
+            return self._resolve_city_fallback(cleaned, fallback_city)
+        return (None, None)
 
     @staticmethod
     def _keyword_fallback_terms(query: str) -> List[str]:

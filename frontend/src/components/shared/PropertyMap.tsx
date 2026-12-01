@@ -69,6 +69,7 @@ export function PropertyMap({ propertyId, onMarkerClick }: PropertyMapProps) {
   return (
     <div className="w-full h-[400px] rounded-2xl overflow-hidden border border-border-custom shadow-sm relative z-0">
       <MapInner 
+        key={`${propertyId}-${data.center.lat}-${data.center.lng}`}
         center={data.center} 
         markers={data.markers} 
         onMarkerClick={onMarkerClick} 

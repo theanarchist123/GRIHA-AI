@@ -465,7 +465,11 @@ async def calculate_commute(
 ):
     """Calculate commute using strict Photon geocoding (with optional pre-resolved coords) and OSRM road routing."""
     if orig_lat is None or orig_lon is None:
-        orig_lat, orig_lon = await chat_agent.geocode_address(origin, allow_fallback=False)
+        orig_lat, orig_lon = await chat_agent.geocode_address(
+            origin,
+            allow_fallback=False,
+            fallback_city=city,
+        )
     if orig_lat is None or orig_lon is None:
         return {"status": "error", "message": "Could not geocode property origin location"}
 
@@ -477,6 +481,7 @@ async def calculate_commute(
                 allow_fallback=False,
                 bias_lat=orig_lat,
                 bias_lon=orig_lon,
+                fallback_city=city,
             )
         if dest_lat is None or dest_lon is None:
             dest_lat, dest_lon = await chat_agent.geocode_address(
@@ -484,6 +489,7 @@ async def calculate_commute(
                 allow_fallback=False,
                 bias_lat=orig_lat,
                 bias_lon=orig_lon,
+                fallback_city=city,
             )
 
     if dest_lat is None or dest_lon is None:
@@ -492,9 +498,13 @@ async def calculate_commute(
             "message": f"Could not find '{dest_clean}'. Try a more specific landmark, locality, or city name.",
         }
 
-    # Get route from OSRM
+    # Get route from OSRM with haversine road-factor fallback
+    from services.neighbourhood_chat_agent import haversine
+
+    duration_sec: float | None = None
+    distance_m: float | None = None
     try:
-        async with httpx.AsyncClient(verify=True, timeout=12.0) as client:
+        async with httpx.AsyncClient(verify=True, timeout=10.0) as client:
             osrm_url = (
                 f"https://router.project-osrm.org/route/v1/driving/"
                 f"{orig_lon},{orig_lat};{dest_lon},{dest_lat}?overview=false"
@@ -505,34 +515,35 @@ async def calculate_commute(
             if route_data.get("code") == "Ok" and route_data.get("routes"):
                 duration_sec = float(route_data["routes"][0]["duration"])
                 distance_m = float(route_data["routes"][0]["distance"])
-
-                driving_mins = max(1, round(duration_sec / 60)) if distance_m > 50 else 0
-                distance_km = round(distance_m / 1000, 1)
-
-                # Realistic transit estimate based on routed distance
-                if distance_m <= 1200:
-                    transit_mins = max(1, round(distance_m / 80))  # walking (~4.8 km/h)
-                else:
-                    # ~22 km/h average urban transit speed + ~8 min access/wait time
-                    transit_mins = max(driving_mins, round((distance_km / 22.0) * 60 + 8))
-
-                return {
-                    "status": "success",
-                    "data": {
-                        "driving": {
-                            "duration_mins": driving_mins,
-                            "distance_km": distance_km,
-                        },
-                        "transit": {
-                            "duration_mins": transit_mins,
-                        },
-                    },
-                }
-            else:
-                return {"status": "error", "message": "Could not calculate road route between these locations"}
     except Exception as e:
-        print(f"Commute error: {e}")
-        return {"status": "error", "message": "Routing service temporarily unavailable. Please try again."}
+        print(f"Commute OSRM error (using haversine road estimate): {e}")
+
+    if distance_m is None or duration_sec is None:
+        straight_m = haversine(orig_lat, orig_lon, dest_lat, dest_lon)
+        distance_m = straight_m * 1.35  # Indian urban road detour factor
+        # Average urban driving speed ~26 km/h
+        duration_sec = (distance_m / 1000.0) / 26.0 * 3600.0
+
+    driving_mins = max(1, round(duration_sec / 60)) if distance_m > 50 else 0
+    distance_km = round(distance_m / 1000, 1)
+
+    if distance_m <= 1200:
+        transit_mins = max(1, round(distance_m / 80))  # walking (~4.8 km/h)
+    else:
+        transit_mins = max(driving_mins, round((distance_km / 22.0) * 60 + 8))
+
+    return {
+        "status": "success",
+        "data": {
+            "driving": {
+                "duration_mins": driving_mins,
+                "distance_km": distance_km,
+            },
+            "transit": {
+                "duration_mins": transit_mins,
+            },
+        },
+    }
 
 import random
 
