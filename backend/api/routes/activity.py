@@ -17,22 +17,16 @@ async def get_activity_feed(
     skip: int = Query(default=0),
     db = Depends(get_db)
 ):
-    """Fetch the activity feed, optionally filtered by user and type."""
-    query_filters = []
+    """Fetch the activity feed strictly scoped to the given user."""
+    if not clerk_id:
+        return {"status": "success", "data": [], "total": 0, "skip": skip, "limit": limit}
 
-    if clerk_id:
-        # Include user-specific and system activities
-        query_filters.append(
-            {"$or": [{"user_id": clerk_id}, {"user_id": None}]}
-        )
-    
+    query_filters = [{"user_id": clerk_id}]
+
     if type_filter and type_filter != "all":
         query_filters.append({"type": type_filter})
 
-    if query_filters:
-        raw_query = {"$and": query_filters}
-    else:
-        raw_query = {}
+    raw_query = {"$and": query_filters} if len(query_filters) > 1 else query_filters[0]
 
     activity_logs = db["activity_logs"]
     total = await activity_logs.count_documents(raw_query)
@@ -46,9 +40,12 @@ async def get_activity_feed(
             "type": act.get("type"),
             "text": act.get("text"),
             "property_name": act.get("property_name"),
+            "propertyName": act.get("property_name"),
             "property_id": act.get("property_id"),
             "action_label": act.get("action_label"),
+            "actionLabel": act.get("action_label"),
             "action_href": act.get("action_href"),
+            "actionHref": act.get("action_href"),
             "timestamp": _relative_time(act.get("created_at")),
             "created_at": act.get("created_at").isoformat() if act.get("created_at") else None,
         })
@@ -61,10 +58,13 @@ def _relative_time(dt) -> str:
     from datetime import datetime, timezone
     if not dt:
         return "Just now"
-    
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
     now = datetime.now(timezone.utc)
     diff = now - dt
-    seconds = diff.total_seconds()
+    seconds = max(0, diff.total_seconds())
 
     if seconds < 60:
         return "Just now"

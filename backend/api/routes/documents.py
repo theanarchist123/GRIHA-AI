@@ -65,7 +65,7 @@ async def upload_document(
     try:
         analysis = await contract_agent.analyze_document(
             file_bytes=file_bytes,
-            filename=file.filename,
+            filename=source_name,
             doc_type=document_type,
             user_id=clerk_id,
             property_id=property_id,
@@ -104,7 +104,7 @@ async def upload_document(
     return {
         "status": "success",
         "document_id": str(doc.id),
-        "filename": file.filename,
+        "filename": source_name,
         "ai_summary": doc.ai_summary,
         "clause_analysis": doc.clause_analysis,
         "extracted_data": doc.extracted_data,
@@ -147,6 +147,34 @@ async def list_documents(clerk_id: Optional[str] = None, skip: int = 0, limit: i
         })
 
     return {"status": "success", "data": result, "total": total, "skip": skip, "limit": limit}
+
+
+@router.get("/templates")
+async def get_templates():
+    """Returns standard legal templates."""
+    return {
+        "status": "success",
+        "data": [
+            {
+                "id": "leave-license-mh",
+                "title": "Leave and License Agreement (Maharashtra)",
+                "description": "Standard 11-month Leave & License agreement compliant with Maharashtra Rent Control Act.",
+                "type": "rental_agreement"
+            },
+            {
+                "id": "rental-agreement-standard",
+                "title": "Standard Rental Agreement",
+                "description": "Generic Indian rental agreement suitable for most states.",
+                "type": "rental_agreement"
+            },
+            {
+                "id": "commercial-lease",
+                "title": "Commercial Lease Agreement",
+                "description": "Standard lease for commercial shops and office spaces.",
+                "type": "lease_agreement"
+            }
+        ]
+    }
 
 
 @router.get("/{document_id}")
@@ -254,31 +282,3 @@ async def rewrite_clause(req: RewriteClauseRequest):
         return {"status": "success", "rewritten_clause": rewritten}
     except Exception as e:
         raise HTTPException(500, f"Failed to rewrite clause: {str(e)}")
-
-
-@router.get("/templates")
-async def get_templates():
-    """Returns standard legal templates."""
-    return {
-        "status": "success",
-        "data": [
-            {
-                "id": "leave-license-mh",
-                "title": "Leave and License Agreement (Maharashtra)",
-                "description": "Standard 11-month Leave & License agreement compliant with Maharashtra Rent Control Act.",
-                "type": "rental_agreement"
-            },
-            {
-                "id": "rental-agreement-standard",
-                "title": "Standard Rental Agreement",
-                "description": "Generic Indian rental agreement suitable for most states.",
-                "type": "rental_agreement"
-            },
-            {
-                "id": "commercial-lease",
-                "title": "Commercial Lease Agreement",
-                "description": "Standard lease for commercial shops and office spaces.",
-                "type": "lease_agreement"
-            }
-        ]
-    }

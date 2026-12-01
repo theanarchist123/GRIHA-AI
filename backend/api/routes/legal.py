@@ -58,7 +58,7 @@ async def analyze_property_legal(request: Request, req: LegalAnalyzeRequest, bac
 
 
 @router.get("/report/{property_id}")
-async def get_legal_report(property_id: str):
+async def get_legal_report(property_id: str, user_id: Optional[str] = None):
     """Fetch the legal report for a property. Generates on-demand if missing."""
     if not ObjectId.is_valid(property_id):
         raise HTTPException(400, "Invalid property ID")
@@ -73,7 +73,7 @@ async def get_legal_report(property_id: str):
     if not report:
         # Generate on-demand
         try:
-            report = await legal_agent.analyze_property(prop)
+            report = await legal_agent.analyze_property(prop, user_id=user_id)
         except Exception as e:
             raise HTTPException(500, f"Legal analysis failed: {str(e)}")
 

@@ -5,6 +5,8 @@ from datetime import datetime
 from bson import ObjectId
 from database.models.visit import Visit
 from database.models.property import Property
+from database.models.user import User
+from services.activity_logger import log_activity
 
 router = APIRouter(prefix="/api/visits", tags=["Visits"])
 
@@ -15,6 +17,7 @@ class VisitCreate(BaseModel):
     property_price: Optional[float] = None
     property_location: Optional[str] = None
     user_email: str
+    clerk_id: Optional[str] = None
     date: datetime
     time_slot: str
     notes: Optional[str] = None
@@ -39,6 +42,22 @@ async def schedule_visit(req: VisitCreate):
         notes=req.notes
     )
     await visit.insert()
+
+    resolved_clerk_id = req.clerk_id
+    if not resolved_clerk_id and req.user_email:
+        user = await User.find_one(User.email == req.user_email)
+        if user:
+            resolved_clerk_id = user.clerk_id
+    if resolved_clerk_id:
+        await log_activity(
+            user_id=resolved_clerk_id,
+            activity_type="system",
+            text=f"Visit scheduled for {req.date.strftime('%b %d')} ({req.time_slot})",
+            property_name=req.property_title,
+            property_id=req.property_id,
+            action_label="Visits",
+            action_href="/visits",
+        )
     
     return {"status": "success", "message": "Visit scheduled successfully", "data": {"id": str(visit.id)}}
 

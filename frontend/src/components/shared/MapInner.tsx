@@ -61,9 +61,9 @@ export default function MapInner({ center, markers, onMarkerClick }: MapInnerPro
       });
       leafletMapRef.current = map;
 
-      // Carto Voyager tile layer (clean, modern look)
-      L.tileLayer("https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png", {
-        attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+      // OpenStreetMap standard tile layer (no API key required)
+      L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+        attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
         maxZoom: 19,
       }).addTo(map);
 

@@ -17,11 +17,10 @@ export default function DocumentDetailsPage({ params }: { params: { id: string }
 
   async function fetchDoc() {
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/documents/`);
+      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/documents/${params.id}`);
       const json = await res.json();
-      if (json.status === "success") {
-        const found = json.data.find((d: any) => d.id === params.id);
-        setDoc(found);
+      if (json.status === "success" && json.data) {
+        setDoc(json.data);
       }
     } catch (err) {
       console.error(err);

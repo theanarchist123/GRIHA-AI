@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
+import { useUser } from "@clerk/nextjs";
 import { motion } from "framer-motion";
 import Link from "next/link";
 import {
@@ -37,6 +38,7 @@ const RISK_CONFIG = {
 
 export default function LegalReportPage() {
   const params = useParams();
+  const { user } = useUser();
   const propertyId = typeof params?.id === "string" ? params.id : Array.isArray(params?.id) ? params.id[0] : "";
 
   const [report, setReport] = useState<LegalReportData | null>(null);
@@ -53,7 +55,11 @@ export default function LegalReportPage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/legal/report/${propertyId}`);
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000';
+      const url = user?.id
+        ? `${apiUrl}/api/legal/report/${propertyId}?user_id=${encodeURIComponent(user.id)}`
+        : `${apiUrl}/api/legal/report/${propertyId}`;
+      const res = await fetch(url);
       const json = await res.json();
       if (json.status === "success" && json.data) {
         setReport(json.data);

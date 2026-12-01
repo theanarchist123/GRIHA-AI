@@ -1,61 +1,86 @@
 from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
+from datetime import datetime, timezone
 from database.models.search_profile import SearchProfile
 from database.models.user import User
+from services.activity_logger import log_activity
 import json
 import google.generativeai as genai
 from config import settings
 
 router = APIRouter(prefix="/api/search", tags=["Search"])
 
+
 class ProfileCreateRequest(BaseModel):
     clerk_id: str
-    user_status: str
-    property_type: str
-    budget_min: int
-    budget_max: int
-    locations: List[str]
-    bhk: List[int]
-    timeline: str
-    purpose: str
+    email: Optional[str] = None
+    name: Optional[str] = None
+    intent: str = "rent"
+    city: str = ""
+    localities: List[str] = []
+    locations: List[str] = []
+    budget_min: Optional[int] = 0
+    budget_max: int = 100000
+    bhk: str = "Any BHK"
     must_haves: List[str] = []
     deal_breakers: List[str] = []
-    amenities: Dict[str, Any] = {}
-    ai_summary: Optional[str] = None
+    commute_destination: Optional[str] = None
+
 
 @router.post("/profile")
 async def save_search_profile(req: ProfileCreateRequest):
     user = await User.find_one(User.clerk_id == req.clerk_id)
     if not user:
-        raise HTTPException(status_code=404, detail="User not synced yet. Please sync first.")
+        user = User(
+            clerk_id=req.clerk_id,
+            email=req.email or f"{req.clerk_id}@clerk.local",
+            name=req.name or "Home Seeker",
+            onboarding_completed=True,
+        )
+        await user.insert()
 
-    # Deactivate existing active profile
-    active_profile = await SearchProfile.find_one(SearchProfile.user_id == user.id, SearchProfile.is_active == True)
-    if active_profile:
-        active_profile.is_active = False
-        await active_profile.save()
+    # Deactivate existing active profiles for this user
+    existing_profiles = await SearchProfile.find(
+        SearchProfile.user.id == user.id,
+        SearchProfile.active == True,
+    ).to_list()
+    for profile in existing_profiles:
+        profile.active = False
+        await profile.save()
+
+    resolved_localities = req.localities or req.locations or ([req.city] if req.city else [])
+    resolved_city = req.city or (resolved_localities[0].split(",")[-1].strip() if resolved_localities else "Mumbai")
 
     new_profile = SearchProfile(
-        user_id=user.id,
-        user_status=req.user_status,
-        property_type=req.property_type,
-        budget={"min": req.budget_min, "max": req.budget_max},
-        locations=req.locations,
-        bhk=req.bhk,
-        timeline=req.timeline,
-        purpose=req.purpose,
+        user=user.id,
+        intent=req.intent or "rent",
+        city=resolved_city,
+        localities=resolved_localities,
+        budget_min=req.budget_min,
+        budget_max=req.budget_max,
+        size=req.bhk or "Any BHK",
         must_haves=req.must_haves,
         deal_breakers=req.deal_breakers,
-        amenities=req.amenities,
-        ai_summary=req.ai_summary,
-        is_active=True
+        commute_destination=req.commute_destination,
+        active=True,
+        updated_at=datetime.now(timezone.utc),
     )
-    
+
     await new_profile.insert()
-    
+
     user.onboarding_completed = True
     await user.save()
+
+    location_label = ", ".join(resolved_localities[:2]) or resolved_city
+    await log_activity(
+        user_id=req.clerk_id,
+        activity_type="system",
+        text=f"Search profile set for {new_profile.size} in {location_label}",
+        property_name=location_label,
+        action_label="Preferences",
+        action_href="/preferences",
+    )
 
     return {"status": "success", "message": "Search profile saved", "profile_id": str(new_profile.id)}
 

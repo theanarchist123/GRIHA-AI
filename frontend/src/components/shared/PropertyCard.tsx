@@ -7,6 +7,7 @@ import { MapPin, Maximize2, Building2, AlertTriangle, Bookmark, Bell } from "luc
 import { useState, useEffect } from "react";
 import { useUser } from "@clerk/nextjs";
 import type { Property } from "@/lib/mockData";
+import { STATIC_IMAGES } from "@/lib/unsplash";
 
 interface PropertyCardProps {
   property: Property;
@@ -47,7 +48,8 @@ export function PropertyCard({ property, className, isSavedToPipeline = false, i
           price: formatPrice(property.price) + (property.priceType === "rent" ? "/mo" : ""),
           image: property.images[0] || "",
           status: "shortlisted",
-          user_email: user_email
+          user_email: user_email,
+          clerk_id: user?.id
         })
       });
       if (res.ok) setSavedToPipeline(true);
@@ -71,6 +73,7 @@ export function PropertyCard({ property, className, isSavedToPipeline = false, i
           price: formatPrice(property.price) + (property.priceType === "rent" ? "/mo" : ""),
           image: property.images[0] || "",
           user_email: user_email,
+          clerk_id: user?.id,
           type: property.bhk || "Property"
         })
       });

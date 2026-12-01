@@ -243,7 +243,7 @@ export default function DashboardPage() {
 
     ws.onopen = () => {
       setScrapeStatus("🔍 Connected! Starting live property search...");
-      ws.send(JSON.stringify({ action: "start_scraping", location, bhk }));
+      ws.send(JSON.stringify({ action: "start_scraping", location, bhk, clerk_id: user?.id }));
     };
 
     ws.onmessage = (event) => {
@@ -296,6 +296,22 @@ export default function DashboardPage() {
   };
 
   useEffect(() => {
+    if (!isLoaded || !user?.id) return;
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:10000";
+    const email = user.primaryEmailAddress?.emailAddress || `${user.id}@clerk.local`;
+    fetch(`${apiUrl}/api/auth/sync-user`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        clerk_id: user.id,
+        email,
+        first_name: user.firstName,
+        last_name: user.lastName,
+      }),
+    }).catch(() => {});
+  }, [isLoaded, user?.id, user?.primaryEmailAddress?.emailAddress, user?.firstName, user?.lastName]);
+
+  useEffect(() => {
     let progressTimer: ReturnType<typeof setInterval> | null = null;
     let finishTimer: ReturnType<typeof setTimeout> | null = null;
     let isCancelled = false;
@@ -307,47 +323,9 @@ export default function DashboardPage() {
         setSearchProgress((prev) => (prev >= 90 ? prev : prev + 9));
       }, 160);
 
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:10000";
+
       try {
-        const params = new URLSearchParams();
-        if (filters.location) params.set("location", filters.location);
-        if (filters.bhk && filters.bhk !== "Any BHK") params.set("bhk", filters.bhk);
-        if (filters.gated) params.set("gated", "true");
-        if (filters.pet) params.set("pet", "true");
-        if (filters.parking) params.set("parking", "true");
-
-        const searchUrl = params.toString()
-          ? `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/properties/search?${params.toString()}`
-          : `${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/properties/search`;
-
-        let searchRes;
-        let retryCount = 0;
-        while (retryCount < 3) {
-          try {
-            searchRes = await fetch(searchUrl);
-            break;
-          } catch (err) {
-            retryCount++;
-            if (retryCount >= 3) throw err;
-            await new Promise(resolve => setTimeout(resolve, 1000));
-          }
-        }
-        
-        if (!searchRes) throw new Error("Failed to fetch after retries");
-        const searchJson = await searchRes.json();
-        let apiProperties = Array.isArray(searchJson.results)
-          ? searchJson.results
-          : Array.isArray(searchJson.data)
-            ? searchJson.data
-            : [];
-
-        if (searchJson?.meta?.fallback_applied && searchJson?.meta?.requested_bhk && filters.location) {
-          setSearchNotice(
-            `No exact ${searchJson.meta.requested_bhk} listings found in ${filters.location}. Showing currently available homes in this location.`
-          );
-        } else {
-          setSearchNotice("");
-        }
-
         const hasActiveFilters =
           Boolean(filters.location) ||
           (Boolean(filters.bhk) && filters.bhk !== "Any BHK") ||
@@ -355,22 +333,85 @@ export default function DashboardPage() {
           filters.pet ||
           filters.parking;
 
-        // Only fallback when there are no active filters
-        if (apiProperties.length === 0 && !hasActiveFilters) {
-          const allRes = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/properties/`);
-          const allJson = await allRes.json();
-          apiProperties = Array.isArray(allJson.data) ? allJson.data : [];
+        let apiProperties: any[] = [];
+
+        if (hasActiveFilters) {
+          const params = new URLSearchParams();
+          if (filters.location) params.set("location", filters.location);
+          if (filters.bhk && filters.bhk !== "Any BHK") params.set("bhk", filters.bhk);
+          if (filters.gated) params.set("gated", "true");
+          if (filters.pet) params.set("pet", "true");
+          if (filters.parking) params.set("parking", "true");
+          if (user?.id) params.set("clerk_id", user.id);
+
+          const searchUrl = `${apiUrl}/api/properties/search?${params.toString()}`;
+          let searchRes;
+          let retryCount = 0;
+          while (retryCount < 3) {
+            try {
+              searchRes = await fetch(searchUrl);
+              break;
+            } catch (err) {
+              retryCount++;
+              if (retryCount >= 3) throw err;
+              await new Promise((resolve) => setTimeout(resolve, 1000));
+            }
+          }
+
+          if (!searchRes) throw new Error("Failed to fetch after retries");
+          const searchJson = await searchRes.json();
+          apiProperties = Array.isArray(searchJson.results)
+            ? searchJson.results
+            : Array.isArray(searchJson.data)
+              ? searchJson.data
+              : [];
+
+          if (searchJson?.meta?.fallback_applied && searchJson?.meta?.requested_bhk && filters.location) {
+            setSearchNotice(
+              `No exact ${searchJson.meta.requested_bhk} listings found in ${filters.location}. Showing currently available homes in this location.`
+            );
+          } else {
+            setSearchNotice("");
+          }
+        } else {
+          setSearchNotice("");
+          if (user?.id) {
+            const myRes = await fetch(
+              `${apiUrl}/api/properties/my-matches?clerk_id=${encodeURIComponent(user.id)}`
+            );
+            if (myRes.ok) {
+              const myJson = await myRes.json();
+              apiProperties = Array.isArray(myJson.data) ? myJson.data : [];
+            }
+          }
         }
 
         setTopMatches(apiProperties.map(normalizeProperty));
 
-        // Fetch Pipeline & Alerts & Activity for logged-in user
+        // Fetch user-specific AI Activity feed
+        if (user?.id) {
+          try {
+            const actRes = await fetch(`${apiUrl}/api/activity/?clerk_id=${encodeURIComponent(user.id)}`);
+            if (actRes.ok) {
+              const actJson = await actRes.json();
+              setRecentActivity(Array.isArray(actJson.data) ? actJson.data : []);
+            } else {
+              setRecentActivity([]);
+            }
+          } catch {
+            setRecentActivity([]);
+          }
+        } else {
+          setRecentActivity([]);
+        }
+
+        // Fetch Pipeline, Alerts & Visits for logged-in user
         if (userEmail) {
           try {
-            const [plRes, alRes, actRes] = await Promise.all([
-              fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/pipeline/?user_email=${encodeURIComponent(userEmail)}`),
-              fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/alerts/?user_email=${encodeURIComponent(userEmail)}`),
-              user?.id ? fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/activity/?clerk_id=${encodeURIComponent(user.id)}`) : Promise.resolve(null)
+            const [plRes, alRes, visitRes] = await Promise.all([
+              fetch(`${apiUrl}/api/pipeline/?user_email=${encodeURIComponent(userEmail)}`),
+              fetch(`${apiUrl}/api/alerts/?user_email=${encodeURIComponent(userEmail)}`),
+              fetch(`${apiUrl}/api/visits/?user_email=${encodeURIComponent(userEmail)}`),
             ]);
             if (plRes.ok) {
               const plJson = await plRes.json();
@@ -389,35 +430,18 @@ export default function DashboardPage() {
                 setSavedAlertIds(new Set(alJson.data.map((item: any) => item.property_id)));
               }
             }
-            if (actRes && actRes.ok) {
-              const actJson = await actRes.json();
-              if (actJson.data) {
-                setRecentActivity(actJson.data);
+            if (visitRes.ok) {
+              const visitJson = await visitRes.json();
+              if (visitJson.data) {
+                setUpcomingVisits(visitJson.data.filter((v: any) => v.status === "scheduled").length);
               }
-            } else {
-              setRecentActivity([]);
-            }
-
-            // Fetch upcoming visits
-            try {
-              const visitRes = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/visits/?user_email=${encodeURIComponent(userEmail)}`);
-              if (visitRes.ok) {
-                const visitJson = await visitRes.json();
-                if (visitJson.data) {
-                  setUpcomingVisits(visitJson.data.filter((v: any) => v.status === "scheduled").length);
-                }
-              }
-            } catch (e) {
-              console.error("Failed to fetch visits:", e);
             }
           } catch (e) {
             console.error("Failed to fetch dashboard user data:", e);
             setPipelineData({ shortlisted: [], underReview: [], negotiating: [], offerMade: [] });
-            setRecentActivity([]);
           }
         } else {
           setPipelineData({ shortlisted: [], underReview: [], negotiating: [], offerMade: [] });
-          setRecentActivity([]);
         }
 
         // ============================================================
@@ -460,7 +484,7 @@ export default function DashboardPage() {
         clearTimeout(finishTimer);
       }
     };
-  }, [filters, isLoaded, userEmail]);
+  }, [filters, isLoaded, user?.id, userEmail]);
 
   const handleApplyFilters = (nextFilters: DashboardSearchFilters) => {
     setFilters(nextFilters);
@@ -578,12 +602,14 @@ export default function DashboardPage() {
                   <Search className="w-8 h-8 text-muted" />
                   <div>
                     <p className="text-sm font-dm font-semibold text-charcoal">
-                      No properties found{filters.location ? ` in ${filters.location}` : ""}
+                      {filters.location
+                        ? `No properties found in ${filters.location}`
+                        : "Start searching to see the listings"}
                     </p>
                     <p className="text-xs font-dm text-muted mt-1">
                       {filters.location
                         ? "Click below to scrape live listings from MagicBricks, 99acres, Housing.com & NoBroker"
-                        : "Enter a location in the search bar to find properties"}
+                        : "Enter a city, locality, or BHK in the search bar above to see your personalized matches here."}
                     </p>
                   </div>
                   {filters.location && (
@@ -651,20 +677,67 @@ export default function DashboardPage() {
               </div>
             )}
           </section>
+          {/* AI Activity Feed on mobile/tablet (< xl) */}
+          <section className="xl:hidden">
+            <div className="flex items-center justify-between mb-4">
+              <h2 className="font-playfair text-2xl text-charcoal">What Griha AI did while you were away</h2>
+              <Link href="/activity" className="text-sm text-forest font-dm hover:underline flex items-center gap-1">
+                View All <ArrowRight className="w-4 h-4" />
+              </Link>
+            </div>
+            <div className="bg-surface rounded-xl border border-border-custom p-3 space-y-1">
+              {recentActivity.length === 0 && (
+                <div className="text-center py-4 text-xs font-dm text-muted">
+                  No recent activity yet. Start searching or saving properties to see updates here.
+                </div>
+              )}
+              {recentActivity.slice(0, 6).map((item: any) => {
+                const iconData = ACTIVITY_ICONS[item.type] || ACTIVITY_ICONS.system;
+                const propName = item.property_name || item.propertyName;
+                const actLabel = item.action_label || item.actionLabel;
+                const actHref = item.action_href || item.actionHref;
+                return (
+                  <div key={`mob-${item.id}`} className="flex gap-3 p-2.5 rounded-lg hover:bg-cream transition-colors">
+                    <div className={`w-8 h-8 rounded-full ${iconData.color} flex items-center justify-center shrink-0`}>
+                      <iconData.icon className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-xs font-dm font-semibold text-charcoal">{item.text}</p>
+                      {propName && <p className="text-[10px] text-muted truncate">{propName}</p>}
+                      <p className="text-[10px] text-muted mt-0.5">{item.timestamp}</p>
+                    </div>
+                    {actLabel && actHref && (
+                      <Link href={actHref} className="text-[10px] text-forest font-semibold hover:underline shrink-0 self-center">
+                        {actLabel}
+                      </Link>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
         </div>
       </div>
 
-      {/* AI Activity Feed - Right Panel - hidden on mobile/tablet */}
+      {/* AI Activity Feed - Right Panel - desktop xl+ */}
       <div className="hidden xl:block fixed right-0 top-0 h-screen w-[300px] bg-surface border-l border-border-custom overflow-y-auto">
-        <div className="p-4 border-b border-border-custom">
+        <div className="p-4 border-b border-border-custom flex items-center justify-between">
           <h3 className="font-dm font-bold text-charcoal text-sm">What Griha AI did while you were away</h3>
+          <Link href="/activity" className="text-[11px] text-forest font-dm font-semibold hover:underline shrink-0">
+            All
+          </Link>
         </div>
         <div className="p-3 space-y-1">
           {recentActivity.length === 0 && (
-            <div className="text-center py-4 text-xs font-dm text-muted">No recent activity</div>
+            <div className="text-center py-6 px-2 text-xs font-dm text-muted">
+              No recent activity yet. Start searching or saving properties to see Griha AI&apos;s actions for your account.
+            </div>
           )}
           {recentActivity.map((item: any, i) => {
             const iconData = ACTIVITY_ICONS[item.type] || ACTIVITY_ICONS.system;
+            const propName = item.property_name || item.propertyName;
+            const actLabel = item.action_label || item.actionLabel;
+            const actHref = item.action_href || item.actionHref;
             return (
               <motion.div
                 key={item.id}
@@ -678,17 +751,17 @@ export default function DashboardPage() {
                 </div>
                 <div className="min-w-0 flex-1">
                   <p className="text-xs font-dm font-semibold text-charcoal">{item.text}</p>
-                  {item.propertyName && (
-                    <p className="text-[10px] text-muted truncate">{item.propertyName}</p>
+                  {propName && (
+                    <p className="text-[10px] text-muted truncate">{propName}</p>
                   )}
                   <p className="text-[10px] text-muted mt-0.5">{item.timestamp}</p>
                 </div>
-                {item.actionLabel && item.actionHref && (
+                {actLabel && actHref && (
                   <Link
-                    href={item.actionHref}
+                    href={actHref}
                     className="text-[10px] text-forest font-semibold hover:underline shrink-0 self-center"
                   >
-                    {item.actionLabel}
+                    {actLabel}
                   </Link>
                 )}
               </motion.div>

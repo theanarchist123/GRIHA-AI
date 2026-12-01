@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import { useUser } from "@clerk/nextjs";
 import { motion } from "framer-motion";
 import { upload } from "@vercel/blob/client";
 import {
@@ -42,6 +44,7 @@ const TYPE_LABELS: Record<string, string> = {
 };
 
 export default function DocumentsPage() {
+  const { user, isLoaded } = useUser();
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
@@ -53,9 +56,10 @@ export default function DocumentsPage() {
   const [selectedTranscript, setSelectedTranscript] = useState<{title: string, summary: string, messages: any[]} | null>(null);
 
   useEffect(() => {
+    if (!isLoaded) return;
     fetchDocuments();
     fetchTemplates();
-  }, []);
+  }, [isLoaded, user?.id]);
 
   async function fetchTemplates() {
     try {
@@ -72,7 +76,11 @@ export default function DocumentsPage() {
   async function fetchDocuments() {
     setLoading(true);
     try {
-      const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/documents/`);
+      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000';
+      const url = user?.id
+        ? `${apiUrl}/api/documents/?clerk_id=${encodeURIComponent(user.id)}`
+        : `${apiUrl}/api/documents/`;
+      const res = await fetch(url);
       const json = await res.json();
       if (json.status === "success") {
         setDocuments(json.data || []);
@@ -96,6 +104,9 @@ export default function DocumentsPage() {
       formData.append("blob_url", blob.url);
       formData.append("filename", file.name);
       formData.append("document_type", guessDocType(file.name));
+      if (user?.id) {
+        formData.append("clerk_id", user.id);
+      }
 
       const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/documents/upload`, {
         method: "POST",
@@ -131,7 +142,7 @@ export default function DocumentsPage() {
       const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/documents/ask`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: searchQuery }),
+        body: JSON.stringify({ question: searchQuery, clerk_id: user?.id }),
       });
       const json = await res.json();
       if (json.status === "success") {
@@ -149,7 +160,7 @@ export default function DocumentsPage() {
     setDragOver(false);
     const files = Array.from(e.dataTransfer.files);
     if (files[0]) uploadFile(files[0]);
-  }, []);
+  }, [user?.id]);
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;

@@ -10,7 +10,7 @@ export default function Page() {
 
   useEffect(() => {
     if (isLoaded && isSignedIn) {
-      router.replace("/onboarding");
+      router.replace("/dashboard");
     }
   }, [isLoaded, isSignedIn, router]);
 
@@ -24,8 +24,10 @@ export default function Page() {
         path="/sign-in"
         routing="path"
         signUpUrl="/sign-up"
-        forceRedirectUrl="/onboarding"
-        fallbackRedirectUrl="/onboarding"
+        forceRedirectUrl="/dashboard"
+        fallbackRedirectUrl="/dashboard"
+        signUpForceRedirectUrl="/onboarding"
+        signUpFallbackRedirectUrl="/onboarding"
       />
     </div>
   );

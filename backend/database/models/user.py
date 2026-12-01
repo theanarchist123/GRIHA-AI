@@ -6,7 +6,11 @@ from typing import Optional
 class User(Document):
     clerk_id: str = Field(..., description="Unique Clerk user ID")
     email: str
-    name: str
+    name: Optional[str] = None
+    first_name: Optional[str] = None
+    last_name: Optional[str] = None
+    phone: Optional[str] = None
+    onboarding_completed: bool = Field(default=False)
     plan: str = Field(default="free", description="free or pro")
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 

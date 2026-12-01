@@ -1,14 +1,69 @@
 import re
 import asyncio
+from datetime import datetime, timezone, timedelta
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException
 from database.models.property import Property
+from database.models.search_history import SearchHistory
+from database.models.match import Match
+from database.models.user import User
+from database.models.activity_log import ActivityLog
 from bson import ObjectId
 from services.gemini_property_content import GeminiPropertyContentService
+from services.activity_logger import log_activity
 
 router = APIRouter(prefix="/api/properties", tags=["Properties"])
 content_service = GeminiPropertyContentService()
+
+
+async def record_search_history(
+    clerk_id: Optional[str],
+    location: Optional[str] = None,
+    bhk: Optional[str] = None,
+    gated: bool = False,
+    pet: bool = False,
+    parking: bool = False,
+    property_ids: Optional[list[str]] = None,
+) -> None:
+    """Upsert a user's search history entry with the matched/scraped property IDs."""
+    if not clerk_id:
+        return
+
+    norm_location = (location or "").strip() or None
+    norm_bhk = bhk.strip() if bhk and bhk != "Any BHK" else "Any BHK"
+    ids_to_store = [pid for pid in dict.fromkeys(property_ids or []) if pid]
+
+    if not norm_location and norm_bhk == "Any BHK" and not gated and not pet and not parking:
+        return
+
+    now = datetime.now(timezone.utc)
+    existing = await SearchHistory.find_one(
+        SearchHistory.clerk_id == clerk_id,
+        SearchHistory.location == norm_location,
+        SearchHistory.bhk == norm_bhk,
+        SearchHistory.gated == gated,
+        SearchHistory.pet == pet,
+        SearchHistory.parking == parking,
+    )
+
+    if existing:
+        merged_ids = list(dict.fromkeys([*ids_to_store, *(existing.property_ids or [])]))
+        existing.property_ids = merged_ids[:60]
+        existing.created_at = now
+        await existing.save()
+    else:
+        entry = SearchHistory(
+            clerk_id=clerk_id,
+            location=norm_location,
+            bhk=norm_bhk,
+            gated=gated,
+            pet=pet,
+            parking=parking,
+            property_ids=ids_to_store[:60],
+            created_at=now,
+        )
+        await entry.insert()
 
 
 def _normalize_location(location: Optional[str]) -> Optional[str]:
@@ -91,6 +146,67 @@ async def list_properties(
     asyncio.create_task(_enrich_missing_card_content(properties))
     return {"status": "success", "data": properties, "total": total, "skip": skip, "limit": limit}
 
+@router.get("/my-matches")
+async def get_my_matches(clerk_id: Optional[str] = None, limit: int = 30):
+    """Return listings exclusively from the requesting user's search history / matches."""
+    if not clerk_id:
+        return {"status": "success", "data": [], "total": 0, "has_history": False}
+
+    history_entries = (
+        await SearchHistory.find(SearchHistory.clerk_id == clerk_id)
+        .sort("-created_at")
+        .limit(20)
+        .to_list()
+    )
+
+    ordered_ids: list[str] = []
+    seen: set[str] = set()
+    for entry in history_entries:
+        for pid in entry.property_ids or []:
+            if pid not in seen and ObjectId.is_valid(pid):
+                seen.add(pid)
+                ordered_ids.append(pid)
+
+    # Include any personalized Match entries for this user
+    user = await User.find_one(User.clerk_id == clerk_id)
+    if user:
+        user_matches = (
+            await Match.find(Match.user.id == user.id)
+            .sort("-match_score")
+            .limit(limit)
+            .to_list()
+        )
+        for m in user_matches:
+            pid = str(m.property.ref.id) if hasattr(m.property, "ref") else str(m.property)
+            if pid not in seen and ObjectId.is_valid(pid):
+                seen.add(pid)
+                ordered_ids.append(pid)
+
+    if not ordered_ids:
+        return {
+            "status": "success",
+            "data": [],
+            "total": 0,
+            "has_history": len(history_entries) > 0,
+        }
+
+    target_ids = [ObjectId(pid) for pid in ordered_ids[:limit]]
+    conditions = _real_listings_guard()
+    conditions.append({"_id": {"$in": target_ids}})
+    props = await Property.find({"$and": conditions}).to_list()
+
+    props_by_id = {str(p.id): p for p in props}
+    ordered_props = [props_by_id[pid] for pid in ordered_ids if pid in props_by_id][:limit]
+
+    asyncio.create_task(_enrich_missing_card_content(ordered_props))
+    return {
+        "status": "success",
+        "data": ordered_props,
+        "total": len(ordered_props),
+        "has_history": True,
+    }
+
+
 @router.get("/search")
 async def search_properties(
     location: Optional[str] = None,
@@ -102,9 +218,35 @@ async def search_properties(
     furnishing: Optional[str] = None,
     min_sqft: Optional[int] = None,
     max_sqft: Optional[int] = None,
+    clerk_id: Optional[str] = None,
+    record_history: bool = True,
     skip: int = 0,
     limit: int = 20,
 ):
+    has_active_filters = (
+        bool(location and location.strip())
+        or bool(bhk and bhk != "Any BHK")
+        or gated
+        or pet
+        or parking
+        or bool(furnishing)
+        or min_sqft is not None
+        or max_sqft is not None
+    )
+
+    # Without active filters, return only this user's search-history matches (or empty)
+    if not has_active_filters:
+        my_matches = await get_my_matches(clerk_id=clerk_id, limit=limit)
+        return {
+            "status": "success",
+            "data": my_matches["data"],
+            "total": my_matches["total"],
+            "skip": skip,
+            "limit": limit,
+            "fallback_applied": False,
+            "meta": {"fallback_applied": False, "requested_bhk": None, "has_history": my_matches["has_history"]},
+        }
+
     conditions = _real_listings_guard()
     location_clause = _build_location_clause(location)
     if location_clause:
@@ -164,6 +306,35 @@ async def search_properties(
         results = await Property.find(fallback_query).sort(sort_expr).skip(skip).limit(limit).to_list()
         fallback_applied = True
 
+    if clerk_id and record_history and skip == 0:
+        matched_ids = [str(p.id) for p in results if p.id]
+        await record_search_history(
+            clerk_id=clerk_id,
+            location=location,
+            bhk=bhk,
+            gated=gated,
+            pet=pet,
+            parking=parking,
+            property_ids=matched_ids,
+        )
+        if results and location:
+            search_text = f"Searched {requested_bhk or 'homes'} in {location.strip()} — {len(results)} match{'es' if len(results) != 1 else ''}"
+            recent_cutoff = datetime.now(timezone.utc) - timedelta(minutes=10)
+            dup = await ActivityLog.find_one(
+                ActivityLog.user_id == clerk_id,
+                ActivityLog.text == search_text,
+                ActivityLog.created_at >= recent_cutoff,
+            )
+            if not dup:
+                await log_activity(
+                    user_id=clerk_id,
+                    activity_type="match",
+                    text=search_text,
+                    property_name=location.strip(),
+                    action_label="View",
+                    action_href=f"/dashboard?location={location.strip()}",
+                )
+
     asyncio.create_task(_enrich_missing_card_content(results))
     return {
         "status": "success",
@@ -171,7 +342,11 @@ async def search_properties(
         "total": total,
         "skip": skip,
         "limit": limit,
-        "fallback_applied": fallback_applied
+        "fallback_applied": fallback_applied,
+        "meta": {
+            "fallback_applied": fallback_applied,
+            "requested_bhk": requested_bhk,
+        },
     }
 
 @router.get("/{property_id}")

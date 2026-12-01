@@ -14,6 +14,7 @@ from database.models.neighbourhood_report import NeighbourhoodReport
 from database.models.rag_models import LegalCorpus, NeighbourhoodReview
 from database.models.activity_log import ActivityLog
 from database.models.visit import Visit
+from database.models.search_history import SearchHistory
 
 from database.models.notification import Notification
 
@@ -38,6 +39,7 @@ async def init_db():
             ActivityLog,
             Visit,
             Notification,
+            SearchHistory,
         ]
     )
     

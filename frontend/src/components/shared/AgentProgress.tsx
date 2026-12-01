@@ -8,6 +8,7 @@ import { buildWebSocketUrl } from "@/lib/api";
 interface AgentProgressProps {
   location: string;
   bhk: string;
+  clerkId?: string;
   onComplete?: () => void;
 }
 
@@ -23,7 +24,7 @@ function getCurrentStage(progress: number) {
   return SEARCH_STAGES.find((s) => progress >= s.min && progress < s.max) || SEARCH_STAGES[SEARCH_STAGES.length - 1];
 }
 
-export function AgentProgress({ location, bhk, onComplete }: AgentProgressProps) {
+export function AgentProgress({ location, bhk, clerkId, onComplete }: AgentProgressProps) {
   const [progress, setProgress] = useState(0);
   const [status, setStatus] = useState("Connecting to Griha AI Agent...");
   const [logs, setLogs] = useState<string[]>([]);
@@ -49,7 +50,7 @@ export function AgentProgress({ location, bhk, onComplete }: AgentProgressProps)
       setError(null);
       setStatus("Connected! Starting live search...");
       setLogs((prev) => [...prev, "WebSocket connected"]);
-      ws.send(JSON.stringify({ action: "start_scraping", location, bhk }));
+      ws.send(JSON.stringify({ action: "start_scraping", location, bhk, clerk_id: clerkId }));
     };
 
     ws.onmessage = (event) => {

@@ -18,11 +18,45 @@ type AlertItem = {
   saveAmount: string;
   status: string;
   target_percentage: number;
+  currentPrice: string;
+  original_price_inr: number | null;
+  current_price_inr: number | null;
+  potential_saving_inr: number;
+  price_history: { price: string; at: string | null }[];
+  last_refresh_at: string | null;
+  source_found: boolean | null;
+  email_sent: boolean | null;
+  email_error: string | null;
 };
+
+const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000';
+const POLL_INTERVAL_MS = 30000;
+
+function formatInr(value: number): string {
+  if (value >= 10000000) return `₹${(value / 10000000).toFixed(2)} Cr`;
+  if (value >= 100000) return `₹${(value / 100000).toFixed(2)} L`;
+  return `₹${Math.round(value).toLocaleString("en-IN")}`;
+}
+
+function PriceTrend({ original, current }: { original: number | null; current: number | null }) {
+  const change = original && current ? ((current - original) / original) * 100 : 0;
+  if (Math.abs(change) < 0.05) {
+    return <span className="text-xs font-bold text-muted font-dm uppercase tracking-wider">→ No change</span>;
+  }
+  return (
+    <span className={`text-xs font-bold font-dm uppercase tracking-wider ${change < 0 ? "text-forest" : "text-red-500"}`}>
+      {change < 0 ? "↓ Down" : "↑ Up"} {Math.abs(change).toFixed(1)}%
+    </span>
+  );
+}
 
 export default function PriceDropAlertsPage() {
   const [alerts, setAlerts] = useState<AlertItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [checking, setChecking] = useState<string | null>(null);
+  const [checkMessage, setCheckMessage] = useState("");
+  const [emailConfigured, setEmailConfigured] = useState(true);
+  const [openHistory, setOpenHistory] = useState<string | null>(null);
   const { user, isLoaded } = useUser();
   
   const userEmail = user?.primaryEmailAddress?.emailAddress;
@@ -31,14 +65,18 @@ export default function PriceDropAlertsPage() {
     if (isLoaded) {
         fetchAlerts();
     }
+    if (!isLoaded || !userEmail) return;
+    // Pick up triggers from the background monitor without a manual reload.
+    const interval = setInterval(() => fetchAlerts(true), POLL_INTERVAL_MS);
+    return () => clearInterval(interval);
   }, [isLoaded, userEmail]);
 
-  const fetchAlerts = async () => {
+  const fetchAlerts = async (silent = false) => {
     if (!userEmail) {
         setLoading(false);
         return;
     }
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       let res;
       let retryCount = 0;
@@ -56,11 +94,38 @@ export default function PriceDropAlertsPage() {
       const json = await res.json();
       if (json.status === "success") {
         setAlerts(json.data);
+        setEmailConfigured(json.email_configured !== false);
       }
     } catch (err) {
       console.error(err);
     } finally {
       setLoading(false);
+    }
+  };
+
+  // Fetches current prices from the listing sites. Pass an alert ID to check just one.
+  const handleCheck = async (alertId?: string) => {
+    if (!userEmail || checking) return;
+    setChecking(alertId || "all");
+    setCheckMessage("");
+    try {
+      const params = new URLSearchParams({ user_email: userEmail });
+      if (alertId) params.set("alert_id", alertId);
+      const res = await fetch(`${API_URL}/api/alerts/check?${params}`, { method: "POST" });
+      if (!res.ok) throw new Error(`Price check failed (${res.status})`);
+      const json = await res.json();
+      let message = `Checked ${json.checked} alert${json.checked === 1 ? "" : "s"}. `;
+      message += json.triggered ? `${json.triggered} newly reached the target price.` : "No new target prices reached.";
+      if (json.not_found_at_source) {
+        message += ` ${json.not_found_at_source} could not be found on the source site at the last check.`;
+      }
+      setCheckMessage(message);
+      await fetchAlerts(true);
+    } catch (err) {
+      console.error(err);
+      setCheckMessage("Could not check prices. Please try again.");
+    } finally {
+      setChecking(null);
     }
   };
 
@@ -108,8 +173,13 @@ export default function PriceDropAlertsPage() {
                 {alerts.filter(a => a.status !== "triggered").length} watching · {alerts.filter(a => a.status === "triggered").length} triggered
               </p>
             </div>
-            <button onClick={fetchAlerts} className="px-4 py-2 border border-border-custom rounded-xl font-dm text-sm font-bold flex items-center gap-2 hover:bg-cream transition-colors">
-              <RefreshCw size={14} /> Check All Prices
+            <button
+              onClick={() => handleCheck()}
+              disabled={checking !== null || alerts.length === 0}
+              className="px-4 py-2 border border-border-custom rounded-xl font-dm text-sm font-bold flex items-center gap-2 hover:bg-cream transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              <RefreshCw size={14} className={checking === "all" ? "animate-spin" : ""} />
+              {checking === "all" ? "Checking..." : "Check All Prices"}
             </button>
           </div>
         </header>
@@ -132,10 +202,7 @@ export default function PriceDropAlertsPage() {
                 <div>
                     <p className="text-[10px] font-bold text-muted uppercase tracking-wider mb-1">Potential Savings</p>
                     <p className="text-2xl font-bold text-forest">
-                      ₹{alerts.reduce((acc, curr) => {
-                          const save = parseFloat(curr.saveAmount.replace(/[^\d.]/g, ''));
-                          return acc + (isNaN(save) ? 0 : save);
-                      }, 0).toFixed(1)} {alerts.length > 0 && alerts[0].saveAmount.includes("Cr") ? "Cr" : "L"}
+                      {formatInr(alerts.reduce((acc, a) => acc + (a.potential_saving_inr || 0), 0))}
                     </p>
                 </div>
             </div>
@@ -153,6 +220,16 @@ export default function PriceDropAlertsPage() {
         {/* List Board */}
         <main className="flex-1 p-4 sm:p-6 bg-cream">
           <div className="max-w-5xl">
+            {!emailConfigured && (
+              <p className="mb-4 rounded-xl border border-warm-gold/30 bg-warm-gold/10 px-4 py-3 text-sm font-dm text-charcoal">
+                Email alerts are currently unavailable. Price drops will still appear in your notifications.
+              </p>
+            )}
+            {(checking || checkMessage) && (
+              <p role="status" className="mb-4 rounded-xl border border-border-custom bg-white px-4 py-3 text-sm font-dm text-charcoal">
+                {checking ? "Fetching current prices from the listing sites. This can take a minute..." : checkMessage}
+              </p>
+            )}
             <h2 className="text-xs font-bold text-muted mb-4 uppercase tracking-wider">
               WATCHING ({alerts.length})
             </h2>
@@ -189,8 +266,9 @@ export default function PriceDropAlertsPage() {
                         
                         {/* Listed At */}
                         <div className="flex-1 min-w-[100px]">
-                          <p className="text-[10px] font-bold text-muted uppercase tracking-wider mb-1">Listed At</p>
-                          <p className="font-bold text-charcoal text-sm">{alert.price}</p>
+                          <p className="text-[10px] font-bold text-muted uppercase tracking-wider mb-1">Current Price</p>
+                          <p className="font-bold text-charcoal text-sm">{alert.currentPrice}</p>
+                          <p className="text-[10px] text-muted font-dm mt-0.5">Added at {alert.price}</p>
                         </div>
                         
                         {/* Alert Target */}
@@ -219,8 +297,8 @@ export default function PriceDropAlertsPage() {
                         
                         {/* Action Pill */}
                         <div className="shrink-0 flex items-start justify-end min-w-[100px]">
-                          <div className="flex items-center gap-1 bg-warm-gold/10 text-warm-gold px-2.5 py-1 rounded-full text-xs font-semibold border border-warm-gold/20">
-                            <Star size={12} fill="currentColor" /> Watching
+                          <div className={`flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold border ${alert.status === "triggered" ? "bg-forest/10 text-forest border-forest/20" : "bg-warm-gold/10 text-warm-gold border-warm-gold/20"}`}>
+                            <Star size={12} fill="currentColor" /> {alert.status === "triggered" ? "Triggered" : "Watching"}
                           </div>
                         </div>
                       </div>
@@ -235,19 +313,26 @@ export default function PriceDropAlertsPage() {
                             <span className="text-xs font-bold text-forest font-dm uppercase tracking-wider">Triggered</span>
                           </>
                         ) : (
-                          <>
-                            <span className="text-warm-gold text-xs">→</span>
-                            <span className="text-xs font-bold text-muted font-dm uppercase tracking-wider">Stable</span>
-                          </>
+                          <PriceTrend original={alert.original_price_inr} current={alert.current_price_inr} />
                         )}
                       </div>
                       
                       <div className="flex items-center gap-4 text-xs font-dm text-muted">
-                        <button className="flex items-center gap-1 hover:text-charcoal transition-colors">
-                          <ChevronDown size={14} /> 2 snapshots
+                        <button
+                          onClick={() => setOpenHistory(openHistory === alert.id ? null : alert.id)}
+                          aria-expanded={openHistory === alert.id}
+                          className="flex items-center gap-1 hover:text-charcoal transition-colors"
+                        >
+                          <ChevronDown size={14} className={openHistory === alert.id ? "rotate-180" : ""} />
+                          {alert.price_history.length} snapshot{alert.price_history.length === 1 ? "" : "s"}
                         </button>
-                        <button className="flex items-center gap-1 hover:text-charcoal transition-colors font-semibold">
-                          <RefreshCw size={14} /> Check now
+                        <button
+                          onClick={() => handleCheck(alert.id)}
+                          disabled={checking !== null}
+                          className="flex items-center gap-1 hover:text-charcoal transition-colors font-semibold disabled:opacity-50"
+                        >
+                          <RefreshCw size={14} className={checking === alert.id ? "animate-spin" : ""} />
+                          {checking === alert.id ? "Checking..." : "Check now"}
                         </button>
                         <button 
                           onClick={() => handleDelete(alert.property_id)}
@@ -257,6 +342,32 @@ export default function PriceDropAlertsPage() {
                           <Trash2 size={14} />
                         </button>
                       </div>
+                    </div>
+
+                    <div className="px-4 py-2 border-t border-border-custom text-[11px] font-dm text-muted flex flex-col gap-1">
+                      <p>
+                        {alert.last_refresh_at
+                          ? `Source site last checked ${new Date(alert.last_refresh_at).toLocaleString()}`
+                          : "Source site not checked yet"}
+                        {alert.source_found === false && " · Listing not found there, showing the last saved price"}
+                      </p>
+                      {alert.status === "triggered" && alert.email_sent === true && <p>Alert email sent</p>}
+                      {alert.status === "triggered" && alert.email_sent === false && alert.email_error && (
+                        <p className="text-red-500">The alert email could not be delivered.</p>
+                      )}
+                      {openHistory === alert.id && (
+                        alert.price_history.length === 0 ? (
+                          <p>No price history recorded yet.</p>
+                        ) : (
+                          <ul>
+                            {alert.price_history.map((snapshot, index) => (
+                              <li key={index}>
+                                {snapshot.at ? new Date(snapshot.at).toLocaleString() : "Unknown time"}: {snapshot.price}
+                              </li>
+                            ))}
+                          </ul>
+                        )
+                      )}
                     </div>
                   </div>
                 ))}

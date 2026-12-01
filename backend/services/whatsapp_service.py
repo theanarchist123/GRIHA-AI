@@ -1,5 +1,6 @@
 from twilio.rest import Client
 from config import settings
+from services.price_utils import format_inr
 import logging
 
 logger = logging.getLogger(__name__)
@@ -19,7 +20,7 @@ class WhatsAppService:
             return
 
         body = (f"🚨 *Price Drop Alert* - {property_title}\n\n"
-                f"Original: ₹{original_price:.2f}L → New: ₹{new_price:.2f}L\n"
+                f"Original: {format_inr(original_price)} → New: {format_inr(new_price)}\n"
                 f"View: {property_url}")
         
         # Ensure to_number has country code

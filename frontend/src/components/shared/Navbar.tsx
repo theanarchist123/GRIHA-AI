@@ -324,6 +324,41 @@ export function DashboardTopBar({ filters, onApplyFilters }: DashboardTopBarProp
     setLocationSuggestions([]);
   };
 
+  const handleAiSearch = async () => {
+    if (!aiQuery.trim() || aiLoading) return;
+    setAiLoading(true);
+    try {
+      const res = await fetch(
+        `${process.env.NEXT_PUBLIC_API_URL || "http://localhost:10000"}/api/search/natural`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ query: aiQuery.trim() }),
+        }
+      );
+      const json = await res.json();
+      const parsed = json?.data || {};
+      const locations = Array.isArray(parsed.locations) ? parsed.locations : [];
+      const amenities: string[] = Array.isArray(parsed.amenities)
+        ? parsed.amenities.map((a: string) => a.toLowerCase())
+        : [];
+      const nextFilters: DashboardSearchFilters = {
+        location: locations[0] || aiQuery.trim(),
+        bhk: parsed.bhk || "Any BHK",
+        gated: amenities.some((a) => a.includes("gated")),
+        pet: amenities.some((a) => a.includes("pet")),
+        parking: amenities.some((a) => a.includes("parking")),
+      };
+      setDraftFilters(nextFilters);
+      if (onApplyFilters) onApplyFilters(nextFilters);
+      setIsSearchExpanded(false);
+    } catch (err) {
+      console.error("AI search failed:", err);
+    } finally {
+      setAiLoading(false);
+    }
+  };
+
   return (
     <div className="sticky top-0 z-30 bg-cream/90 backdrop-blur-md border-b border-border-custom">
       <div className="flex items-center px-3 sm:px-6 py-3 min-h-[60px] lg:min-h-[72px] gap-2 sm:gap-4">

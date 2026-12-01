@@ -329,16 +329,23 @@ Write a natural response (2-4 sentences). Reference the broker's last message. S
         )
         await negotiation.insert()
 
-        # Log activity
-        await log_activity(
-            user_id=None,
-            activity_type="negotiation",
-            text=f"Opening offer sent — ₹{opening_offer:,}/month",
-            property_name=f"{prop.bhk}, {prop.locality}",
-            property_id=str(prop.id),
-            action_label="View Thread",
-            action_href=f"/negotiate/{prop.id}",
-        )
+        # Log activity for the specific user
+        resolved_clerk_id = None
+        if user_id:
+            from database.models.user import User
+            user_doc = await User.get(user_id)
+            if user_doc:
+                resolved_clerk_id = user_doc.clerk_id
+        if resolved_clerk_id:
+            await log_activity(
+                user_id=resolved_clerk_id,
+                activity_type="negotiation",
+                text=f"Opening offer sent — ₹{opening_offer:,}/month",
+                property_name=f"{prop.bhk}, {prop.locality}",
+                property_id=str(prop.id),
+                action_label="View Thread",
+                action_href=f"/negotiate/{prop.id}",
+            )
 
         # Send actual WhatsApp message if contact provided
         if broker_contact and broker_contact != "unknown":
@@ -463,16 +470,24 @@ Write a natural response (2-4 sentences). Reference the broker's last message. S
         neg.langgraph_state = state
         await neg.save()
 
-        # Log activity
-        await log_activity(
-            user_id=None,
-            activity_type="negotiation",
-            text=f"Broker responded — {analysis.get('broker_sentiment', 'unknown')} sentiment",
-            property_name=f"{prop.bhk}, {prop.locality}",
-            property_id=str(prop.id),
-            action_label="Review",
-            action_href=f"/negotiate/{prop.id}",
-        )
+        # Log activity for the specific user
+        resolved_clerk_id = None
+        if neg.user:
+            from database.models.user import User
+            owner_id = neg.user.ref.id if hasattr(neg.user, "ref") else neg.user
+            user_doc = await User.get(owner_id)
+            if user_doc:
+                resolved_clerk_id = user_doc.clerk_id
+        if resolved_clerk_id:
+            await log_activity(
+                user_id=resolved_clerk_id,
+                activity_type="negotiation",
+                text=f"Broker responded — {analysis.get('broker_sentiment', 'unknown')} sentiment",
+                property_name=f"{prop.bhk}, {prop.locality}",
+                property_id=str(prop.id),
+                action_label="Review",
+                action_href=f"/negotiate/{prop.id}",
+            )
 
         return result
 

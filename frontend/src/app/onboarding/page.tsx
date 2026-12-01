@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback } from "react";
 import { useRouter } from "next/navigation";
+import { useUser } from "@clerk/nextjs";
 import { motion, AnimatePresence } from "framer-motion";
 import { STATIC_IMAGES } from "@/lib/unsplash";
 import { AgentProgress } from "@/components/shared/AgentProgress";
@@ -56,6 +57,8 @@ function TypingIndicator() {
 
 export default function OnboardingPage() {
   const router = useRouter();
+  const { user, isLoaded } = useUser();
+  const [checkingStatus, setCheckingStatus] = useState(true);
   const [step, setStep] = useState(0);
   const [messages, setMessages] = useState<Message[]>([]);
   const [isTyping, setIsTyping] = useState(true);
@@ -69,6 +72,54 @@ export default function OnboardingPage() {
   const [selectedPrefs, setSelectedPrefs] = useState<string[]>([]);
   const [dealBreakers, setDealBreakers] = useState("");
   const [bhk, setBhk] = useState<string>("");
+
+  // Gate onboarding: only show to newly created accounts on their first visit
+  useEffect(() => {
+    if (!isLoaded) return;
+
+    let cancelled = false;
+    async function verifyOnboardingEligibility() {
+      if (!user) {
+        if (!cancelled) setCheckingStatus(false);
+        return;
+      }
+
+      if (user.unsafeMetadata?.onboardingCompleted === true) {
+        router.replace("/dashboard");
+        return;
+      }
+
+      try {
+        const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:10000";
+        const res = await fetch(`${apiUrl}/api/auth/status/${encodeURIComponent(user.id)}`);
+        if (res.ok) {
+          const json = await res.json();
+          if (json?.onboarding_completed) {
+            try {
+              await user.update({
+                unsafeMetadata: { ...user.unsafeMetadata, onboardingCompleted: true },
+              });
+            } catch {
+              // ignore Clerk metadata sync errors
+            }
+            router.replace("/dashboard");
+            return;
+          }
+        }
+      } catch {
+        // Backend check failed; allow onboarding to continue
+      }
+
+      if (!cancelled) {
+        setCheckingStatus(false);
+      }
+    }
+
+    verifyOnboardingEligibility();
+    return () => {
+      cancelled = true;
+    };
+  }, [isLoaded, user, router]);
 
   const fetchLocationSuggestions = async (query: string) => {
     if (!query || query.length < 2) {
@@ -107,10 +158,11 @@ export default function OnboardingPage() {
     setMessages((prev) => [...prev, { from: "user", content }]);
   }, []);
 
-  // Initialize first message
+  // Initialize first message once onboarding eligibility is confirmed
   useEffect(() => {
+    if (checkingStatus) return;
     addAIMessage("Hey there! I'm Griha AI. Let's find you the perfect home. First — are you looking to rent or buy?");
-  }, [addAIMessage]);
+  }, [checkingStatus, addAIMessage]);
 
   const handleIntent = (value: string) => {
     setIntent(value);
@@ -139,9 +191,60 @@ export default function OnboardingPage() {
     }, 500);
   };
 
+  const persistOnboardingCompletion = useCallback(async () => {
+    if (!user) return;
+    const apiUrl = process.env.NEXT_PUBLIC_API_URL || "http://localhost:10000";
+    const email = user.primaryEmailAddress?.emailAddress || `${user.id}@clerk.local`;
+    const resolvedCity = city ? city.split(",").slice(-1)[0].trim() : "Mumbai";
+
+    try {
+      await fetch(`${apiUrl}/api/search/profile`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clerk_id: user.id,
+          email,
+          name: user.fullName || user.firstName || "Home Seeker",
+          intent: intent || "rent",
+          city: resolvedCity,
+          localities: city ? [city] : [],
+          bhk: bhk || "Any BHK",
+          must_haves: selectedPrefs,
+          deal_breakers: dealBreakers
+            ? dealBreakers.split(",").map((s) => s.trim()).filter(Boolean)
+            : [],
+        }),
+      });
+    } catch {
+      // Fallback: still mark onboarding complete
+      try {
+        await fetch(`${apiUrl}/api/auth/complete-onboarding`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            clerk_id: user.id,
+            email,
+            name: user.fullName || user.firstName || "Home Seeker",
+          }),
+        });
+      } catch {
+        // ignore
+      }
+    }
+
+    try {
+      await user.update({
+        unsafeMetadata: { ...user.unsafeMetadata, onboardingCompleted: true },
+      });
+    } catch {
+      // ignore Clerk metadata update error
+    }
+  }, [user, intent, city, bhk, selectedPrefs, dealBreakers]);
+
   const handleDealBreakers = () => {
     addUserMessage(dealBreakers || "None specifically");
     setStep(4);
+    persistOnboardingCompletion();
     // Show completion animation
     setTimeout(() => {
       setShowComplete(true);
@@ -159,6 +262,9 @@ export default function OnboardingPage() {
     router.push(`/dashboard?${params.toString()}`);
   };
 
+  if (checkingStatus) {
+    return <div className="min-h-screen bg-cream" />;
+  }
 
   // Completion screen
   if (showComplete) {
@@ -167,6 +273,7 @@ export default function OnboardingPage() {
         <AgentProgress 
           location={city || "Your Location"} 
           bhk={bhk || "Any BHK"} 
+          clerkId={user?.id}
           onComplete={handleScrapeComplete} 
         />
       </div>

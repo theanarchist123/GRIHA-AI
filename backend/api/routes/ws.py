@@ -53,13 +53,14 @@ async def scrape_progress(websocket: WebSocket, client_id: str):
             if req_data.get("action") == "start_scraping":
                 location = req_data.get("location", "Unknown Location")
                 bhk = req_data.get("bhk", "Any BHK")
+                clerk_id = req_data.get("clerk_id")
 
                 scraper = ScraperAgent(websocket)
 
                 # Run scraping in a task with error handling
                 async def _run_scrape():
                     try:
-                        await scraper.run_scrape_workflow(location, bhk)
+                        await scraper.run_scrape_workflow(location, bhk, clerk_id=clerk_id)
                     except WebSocketDisconnect:
                         pass  # Client left, that's fine
                     except asyncio.CancelledError:

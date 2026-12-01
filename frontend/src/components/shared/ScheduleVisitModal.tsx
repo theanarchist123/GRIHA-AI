@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useUser } from "@clerk/nextjs";
 import { motion, AnimatePresence } from "framer-motion";
 import { Calendar, Clock, X, CalendarPlus, Loader2 } from "lucide-react";
 
@@ -16,6 +17,7 @@ interface ScheduleVisitModalProps {
 }
 
 export function ScheduleVisitModal({ isOpen, onClose, propertyTitle, propertyAddress, propertyId, propertyImage, propertyPrice, userEmail }: ScheduleVisitModalProps) {
+  const { user } = useUser();
   const [date, setDate] = useState("");
   const [time, setTime] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -41,6 +43,7 @@ export function ScheduleVisitModal({ isOpen, onClose, propertyTitle, propertyAdd
           property_price: propertyPrice,
           property_location: propertyAddress,
           user_email: userEmail,
+          clerk_id: user?.id,
           date: `${date}T00:00:00Z`,
           time_slot: time,
           notes: "",

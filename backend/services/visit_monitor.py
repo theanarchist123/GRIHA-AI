@@ -47,7 +47,8 @@ async def monitor_visits_loop():
                 
                 # Send email
                 try:
-                    email_service.send_visit_reminder(
+                    await asyncio.to_thread(
+                        email_service.send_visit_reminder,
                         recipient_email=visit.user_email,
                         property_title=prop.title,
                         date=visit.date.strftime("%Y-%m-%d"),

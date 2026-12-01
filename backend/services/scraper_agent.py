@@ -422,7 +422,7 @@ class ScraperAgent:
     # Main workflow
     # ------------------------------------------------------------------
 
-    async def run_scrape_workflow(self, location: str, bhk: str):
+    async def run_scrape_workflow(self, location: str, bhk: str, clerk_id: Optional[str] = None):
         await self.send_update(5, f"🚀 Starting live property search for {bhk} in {location}...")
         await asyncio.sleep(0.3)
 
@@ -431,6 +431,28 @@ class ScraperAgent:
             live_saved = len(live_records)
 
             if live_saved > 0:
+                if clerk_id:
+                    try:
+                        from api.routes.properties import record_search_history
+                        from services.activity_logger import log_activity
+                        saved_ids = [str(p.id) for p in live_records if p.id]
+                        await record_search_history(
+                            clerk_id=clerk_id,
+                            location=location,
+                            bhk=bhk,
+                            property_ids=saved_ids,
+                        )
+                        await log_activity(
+                            user_id=clerk_id,
+                            activity_type="match",
+                            text=f"Scraped {live_saved} new listing{'s' if live_saved != 1 else ''} in {location}",
+                            property_name=f"{bhk} in {location}",
+                            action_label="View",
+                            action_href=f"/dashboard?location={quote(location)}",
+                        )
+                    except Exception as e:
+                        print(f"  [scraper] Failed to record user history/activity: {e}")
+
                 # Try AI enrichment in background (non-blocking)
                 try:
                     from services.gemini_property_content import GeminiPropertyContentService

@@ -2,6 +2,8 @@ from fastapi import APIRouter, HTTPException, Depends
 from typing import List, Dict, Any, Optional
 from pydantic import BaseModel
 from database.mongo import get_db
+from database.models.user import User
+from services.activity_logger import log_activity
 
 router = APIRouter(prefix="/api/pipeline", tags=["Pipeline"])
 
@@ -13,6 +15,7 @@ class PipelineItemCreate(BaseModel):
     image: str
     status: str = "shortlisted"
     user_email: str = "guest@example.com"
+    clerk_id: Optional[str] = None
 
 class PipelineItemUpdate(BaseModel):
     status: str
@@ -27,10 +30,27 @@ async def add_to_pipeline(item: PipelineItemCreate, db = Depends(get_db)):
         if existing:
             return {"status": "success", "message": "Already in pipeline", "data": {"id": str(existing["_id"])}}
             
-        doc = item.dict()
+        doc = item.dict(exclude={"clerk_id"})
         doc["aiAction"] = "Added to pipeline"
         
         result = await pipeline_collection.insert_one(doc)
+
+        resolved_clerk_id = item.clerk_id
+        if not resolved_clerk_id and item.user_email and item.user_email != "guest@example.com":
+            user = await User.find_one(User.email == item.user_email)
+            if user:
+                resolved_clerk_id = user.clerk_id
+        if resolved_clerk_id:
+            await log_activity(
+                user_id=resolved_clerk_id,
+                activity_type="match",
+                text="Shortlisted property to pipeline",
+                property_name=item.title,
+                property_id=item.property_id,
+                action_label="Pipeline",
+                action_href="/pipeline",
+            )
+
         return {"status": "success", "message": "Added to pipeline", "data": {"id": str(result.inserted_id)}}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))

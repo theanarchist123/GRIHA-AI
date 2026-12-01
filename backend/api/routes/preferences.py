@@ -29,7 +29,7 @@ async def get_preferences(clerk_id: str):
         raise HTTPException(404, "User not found")
 
     profile = await SearchProfile.find_one(
-        SearchProfile.user == user.id,
+        SearchProfile.user.id == user.id,
         SearchProfile.active == True,
     )
 
@@ -63,7 +63,7 @@ async def update_preferences(clerk_id: str, req: PreferencesUpdateRequest):
         raise HTTPException(404, "User not found")
 
     profile = await SearchProfile.find_one(
-        SearchProfile.user == user.id,
+        SearchProfile.user.id == user.id,
         SearchProfile.active == True,
     )
 
