@@ -242,6 +242,44 @@ async def find_place(
     return None
 
 
+async def find_place_fast(
+    query: str, near: Optional[Tuple[float, float]] = None, max_km: float = MAX_COMMUTE_KM
+) -> Optional[Place]:
+    """
+    Like find_place, but asks both map services at once and takes the first real match, since
+    either one can be many seconds slower than the other. For one-off lookups only.
+    """
+    query = " ".join((query or "").split())
+    if not search_words(query):
+        return None
+    key = (query.lower(), tuple(round(v, 2) for v in near) if near else None, max_km)
+    if key in _cache:
+        return _cache[key]
+
+    tasks = [asyncio.create_task(_photon(query, near)), asyncio.create_task(_nominatim(query))]
+    answered = False
+    try:
+        for next_done in asyncio.as_completed(tasks):
+            try:
+                candidates = await next_done
+            except Exception as exc:
+                print(f"  [geocoder] Map search failed for {query!r}: {exc!r}")
+                continue
+            answered = True
+            place = _best(query, candidates, near, max_km)
+            if place:
+                if len(_cache) >= CACHE_MAX_ENTRIES:
+                    _cache.clear()
+                _cache[key] = place
+                return place
+    finally:
+        for task in tasks:
+            task.cancel()
+    if not answered:
+        raise MapUnavailable()
+    return None
+
+
 async def _ai_search_queries(query: str, city: Optional[str]) -> List[str]:
     prompt = (
         "A person in India typed a commute destination that a map search could not find.\n"

@@ -14,6 +14,7 @@ from typing import Optional, Dict, Any, List
 import google.generativeai as genai
 from config import settings
 from database.models.document import DocumentModel
+from services import groq_client
 from services.activity_logger import log_activity
 from services.basic_document_check import basic_check, search_documents
 
@@ -55,6 +56,15 @@ class ContractAgent:
     async def _generate(self, contents, parse=None):
         """Return the first model's answer that arrives (and parses, if `parse` is given)."""
         quota_exhausted = False
+        # Groq first for text. Images, and documents too big for its token limit, go to Gemini.
+        if isinstance(contents, str) and groq_client.is_configured():
+            try:
+                return await groq_client.groq_generate(
+                    contents, max_tokens=6000, timeout=MODEL_TIMEOUT_SECONDS, parse=parse
+                )
+            except groq_client.GroqError as e:
+                quota_exhausted = e.quota_exhausted
+                print(f"[ContractAgent] Groq failed: {str(e)[:200]}")
         for name in MODELS:
             try:
                 response = await asyncio.wait_for(

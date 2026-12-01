@@ -40,6 +40,12 @@ class Property(Document):
     rera_registered: bool = False
     rera_number: Optional[str] = None
     
+    # Saved map pin, so the slow address lookup runs once per property
+    map_lat: Optional[float] = None
+    map_lng: Optional[float] = None
+    map_precision: Optional[str] = None  # building, locality
+    map_address: Optional[str] = None    # address the pin was looked up for
+
     # 768-dimensional float array for Gemini embedding-001
     embedding: Optional[List[float]] = None
     

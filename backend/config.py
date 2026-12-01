@@ -19,6 +19,8 @@ class Settings(BaseSettings):
     google_maps_api_key: Optional[str] = None
     resend_api_key: Optional[str] = None
     ollama_api_key: Optional[str] = None
+    groq_api_key: Optional[str] = None
+    groq_models: Optional[str] = None
     email_sender_email: Optional[str] = None
     email_sender_password: Optional[str] = None
     brevo_api_key: Optional[str] = None

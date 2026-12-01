@@ -87,7 +87,7 @@ export default function NeighbourhoodChat({ propertyId, onUpdateMap }: Neighbour
         <h2 className="font-playfair text-xl text-white flex items-center gap-2">
           <Bot className="w-5 h-5 text-warm-gold" /> Neighbourhood AI
         </h2>
-        <p className="text-xs text-dark-text font-dm mt-1">Powered by Gemini & OpenStreetMap</p>
+        <p className="text-xs text-dark-text font-dm mt-1">AI answers using OpenStreetMap data</p>
       </div>
 
       <div className="flex-1 overflow-y-auto p-4 space-y-4">

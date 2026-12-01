@@ -243,9 +243,9 @@ Return ONLY the JSON array, no markdown, no explanation.
 
         return filtered[:10]
 
-    async def chat(self, property_id: str, property_address: str, property_title: str, query: str) -> Dict[str, Any]:
-        """Full pipeline: Geocode -> Extract Intent -> Photon POI Search -> LLM Format."""
-        lat, lng = await self.geocode_address(property_address)
+    async def chat(self, property_title: str, center: Dict[str, Any], query: str) -> Dict[str, Any]:
+        """Full pipeline: Extract Intent -> Photon POI Search -> LLM Format."""
+        lat, lng, property_address = center["lat"], center["lng"], center["address"]
 
         search_terms = await self.extract_search_terms(query)
         pois = await self.fetch_nearby_places(lat, lng, search_terms)
@@ -278,6 +278,6 @@ Limit response to 2-3 short paragraphs.
 
         return {
             "answer": answer,
-            "property_center": {"lat": lat, "lng": lng, "address": property_address},
+            "property_center": center,
             "markers": pois,
         }

@@ -23,7 +23,7 @@ interface PointOfInterest {
 }
 
 interface MapState {
-  center: { lat: number; lng: number; address: string } | null;
+  center: { lat: number; lng: number; address: string; precision?: string } | null;
   markers: PointOfInterest[];
 }
 
@@ -42,11 +42,35 @@ export default function NeighbourhoodPage() {
   
   const [aqiData, setAqiData] = useState<any>(null);
   const [walkScoreData, setWalkScoreData] = useState<any>(null);
+  const [locationFailed, setLocationFailed] = useState(false);
+  const [locationAttempt, setLocationAttempt] = useState(0);
+
+  // The map pin loads on its own, so a slow map lookup never blocks the rest of the page.
+  useEffect(() => {
+    if (!propertyId) return;
+    let cancelled = false;
+    setLocationFailed(false);
+
+    async function loadLocation() {
+      try {
+        const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/neighbourhood/location/${propertyId}`);
+        const json = await res.json();
+        if (!res.ok || json.status !== "success") throw new Error(`Location failed (${res.status})`);
+        // Keep the places from a chat reply if one arrived first.
+        if (!cancelled) setMapState((prev) => ({ ...prev, center: prev.center ?? json.data }));
+      } catch (err) {
+        console.error(err);
+        if (!cancelled) setLocationFailed(true);
+      }
+    }
+
+    loadLocation();
+    return () => { cancelled = true; };
+  }, [propertyId, locationAttempt]);
 
   useEffect(() => {
     if (!propertyId) return;
-    
-    // Initial fetch to get the property details and trigger geocoding
+
     async function initProperty() {
       setLoading(true);
       try {
@@ -55,23 +79,6 @@ export default function NeighbourhoodPage() {
         
         if (json.status === "success" && json.data) {
           const prop = json.data;
-          const address = prop.address || `${prop.locality}, ${prop.city}`;
-          
-          // Send an initial hidden chat query to just get coordinates
-          const geoRes = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:10000'}/api/neighbourhood/chat`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ property_id: propertyId, query: "where is this exactly?" })
-          });
-          const geoData = await geoRes.json();
-          
-          if (geoData.status === "success" && geoData.data.property_center) {
-            setMapState({
-              center: geoData.data.property_center,
-              markers: []
-            });
-          }
-          
           // Fetch AQI and WalkScore
           const locality = prop.locality || prop.city || "Mumbai";
           
@@ -107,7 +114,7 @@ export default function NeighbourhoodPage() {
       <div className="min-h-screen bg-dark-bg flex items-center justify-center">
         <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} className="text-center space-y-4">
           <Loader2 className="w-10 h-10 text-warm-gold animate-spin mx-auto" />
-          <p className="font-dm text-white text-lg">Initializing Neighbourhood Map...</p>
+          <p className="font-dm text-white text-lg">Loading property...</p>
         </motion.div>
       </div>
     );
@@ -144,8 +151,18 @@ export default function NeighbourhoodPage() {
           {mapState.center ? (
             <MapComponent center={mapState.center} markers={mapState.markers} />
           ) : (
-            <div className="w-full h-full flex items-center justify-center bg-dark-card border border-dark-border">
-              <Loader2 className="w-8 h-8 text-warm-gold animate-spin" />
+            <div className="w-full h-full flex flex-col gap-3 items-center justify-center bg-dark-card border border-dark-border">
+              {locationFailed ? (
+                <>
+                  <p className="text-sm font-dm text-white">Couldn&apos;t load the map location.</p>
+                  <button onClick={() => setLocationAttempt((n) => n + 1)} className="text-sm font-dm text-warm-gold underline">Retry</button>
+                </>
+              ) : (
+                <>
+                  <Loader2 className="w-8 h-8 text-warm-gold animate-spin" />
+                  <p className="text-sm font-dm text-dark-text">Finding this property on the map...</p>
+                </>
+              )}
             </div>
           )}
           
@@ -153,8 +170,13 @@ export default function NeighbourhoodPage() {
             <div className="bg-dark-bg/90 backdrop-blur-md px-4 py-2 rounded-xl border border-dark-border shadow-lg">
               <div className="flex items-center gap-2 text-sm font-dm text-white">
                 <MapPin className="w-4 h-4 text-warm-gold" />
-                <span className="font-semibold truncate max-w-xs">{mapState.center?.address || "Loading location..."}</span>
+                <span className="font-semibold truncate max-w-xs">{mapState.center?.address || (locationFailed ? "Location unavailable" : "Loading location...")}</span>
               </div>
+              {(mapState.center?.precision === "locality" || mapState.center?.precision === "city") && (
+                <p className="text-[11px] font-dm text-dark-text mt-1">
+                  Approximate pin: showing the {mapState.center.precision === "city" ? "city centre" : "area"}, not the building.
+                </p>
+              )}
             </div>
             
             {aqiData && (

@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from typing import Optional
 from services.neighbourhood_agent import NeighbourhoodAgent
 from services.neighbourhood_chat_agent import NeighbourhoodChatAgent
+from services.property_location import property_center
 from database.models.property import Property
 from bson import ObjectId
 
@@ -32,19 +33,25 @@ async def chat_with_neighbourhood(req: ChatRequest):
         # If still not found, we can try by locality? But we need a property for exact location
         raise HTTPException(404, "Property not found")
         
-    # Get address or locality to geocode
-    address = prop.address if prop.address else f"{prop.locality}, {prop.city}"
-    
     try:
         res = await chat_agent.chat(
-            property_id=str(prop.id), 
-            property_address=address, 
-            property_title=prop.title, 
+            property_title=prop.title,
+            center=await property_center(prop),
             query=req.query
         )
         return {"status": "success", "data": res}
     except Exception as e:
         raise HTTPException(500, f"Chat failed: {str(e)}")
+
+@router.get("/location/{property_id}")
+async def get_property_location(property_id: str):
+    """Just the map pin: no AI and no nearby-places search, so the map can open quickly."""
+    prop = await Property.get(ObjectId(property_id)) if ObjectId.is_valid(property_id) else None
+    if not prop:
+        prop = await Property.find_one(Property.external_id == property_id)
+    if not prop:
+        raise HTTPException(404, "Property not found")
+    return {"status": "success", "data": await property_center(prop)}
 
 @router.get("/amenities/{property_id}")
 async def get_nearby_amenities(property_id: str):
@@ -58,21 +65,9 @@ async def get_nearby_amenities(property_id: str):
     if not prop:
         raise HTTPException(404, "Property not found")
         
-    address = prop.address if prop.address else f"{prop.locality}, {prop.city}"
-
     try:
-        lat, lng = await chat_agent.geocode_address(
-            address,
-            allow_fallback=False,
-            fallback_city=prop.city,
-        )
-        if lat is None or lng is None:
-            locality_addr = ", ".join(p for p in [prop.locality, prop.city] if p)
-            lat, lng = await chat_agent.geocode_address(
-                locality_addr,
-                allow_fallback=True,
-                fallback_city=prop.city,
-            )
+        center = await property_center(prop)
+        lat, lng = center["lat"], center["lng"]
 
         categories = {
             "school": ["school"],
@@ -94,7 +89,7 @@ async def get_nearby_amenities(property_id: str):
         return {
             "status": "success",
             "data": {
-                "center": {"lat": lat, "lng": lng, "address": address},
+                "center": center,
                 "markers": all_markers
             }
         }
