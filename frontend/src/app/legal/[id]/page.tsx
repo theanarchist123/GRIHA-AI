@@ -106,38 +106,45 @@ export default function LegalReportPage() {
 
   const riskConfig = RISK_CONFIG[report.overall_risk] || RISK_CONFIG.caution;
 
+  const reraStatus = report.rera?.status || "Unknown";
+  const encStatus = report.encumbrance?.status || "Manual Check Required";
+  const taxStatus = report.property_tax?.status || "Unknown";
+  const builderStatus = report.builder_track_record?.status || "N/A";
+
   const checks = [
     {
       title: "RERA Registration",
-      status: report.rera.status,
-      statusColor: report.rera.status === "Registered" || report.rera.status === "Not Applicable" ? "success" : report.rera.status === "Pending" ? "warm-gold" : "danger",
-      details: report.rera.details || (
-        report.rera.status === "Registered"
-          ? `Registered under number ${report.rera.number}. ${report.rera.complaints} complaints on record.`
-          : report.rera.status === "Not Applicable"
+      status: reraStatus,
+      statusColor: reraStatus === "Registered" || reraStatus === "Not Applicable" ? "success" : reraStatus === "Pending" || reraStatus === "Unknown" ? "warm-gold" : "danger",
+      details: report.rera?.details || (
+        reraStatus === "Registered"
+          ? `Registered under number ${report.rera?.number || "N/A"}. ${report.rera?.complaints ?? 0} complaints on record.`
+          : reraStatus === "Not Applicable"
           ? "RERA does not apply to resale properties in established societies."
-          : report.rera.status === "Pending"
+          : reraStatus === "Pending"
           ? "RERA registration is still pending."
+          : reraStatus === "Unknown"
+          ? "RERA details were not provided in the source listing. Verify on the state RERA portal."
           : "Not registered under RERA."
       ),
     },
     {
       title: "Encumbrance Certificate",
-      status: report.encumbrance.status,
-      statusColor: report.encumbrance.status === "Clear" ? "success" : report.encumbrance.status === "Manual Check Required" ? "warm-gold" : "danger",
-      details: report.encumbrance.details,
+      status: encStatus,
+      statusColor: encStatus === "Clear" ? "success" : encStatus === "Manual Check Required" ? "warm-gold" : "danger",
+      details: report.encumbrance?.details || "Encumbrance certificate requires manual verification at the sub-registrar office.",
     },
     {
       title: "Property Tax",
-      status: report.property_tax.status,
-      statusColor: report.property_tax.status === "Paid" ? "success" : "warm-gold",
-      details: report.property_tax.details,
+      status: taxStatus,
+      statusColor: taxStatus === "Paid" ? "success" : "warm-gold",
+      details: report.property_tax?.details || "Verify latest municipal property tax receipts directly with the owner or society.",
     },
     {
       title: "Builder Track Record",
-      status: report.builder_track_record.status,
-      statusColor: report.builder_track_record.status === "Good" || report.builder_track_record.status === "N/A" ? "success" : report.builder_track_record.status === "Average" ? "warm-gold" : "danger",
-      details: report.builder_track_record.details,
+      status: builderStatus,
+      statusColor: builderStatus === "Good" || builderStatus === "N/A" ? "success" : builderStatus === "Average" ? "warm-gold" : "danger",
+      details: report.builder_track_record?.details || "Builder information was not included in the source listing.",
     },
   ];
 

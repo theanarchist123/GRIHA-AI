@@ -21,6 +21,21 @@ class LegalAnalyzeRequest(BaseModel):
     user_id: Optional[str] = None
 
 
+def _is_report_valid(report: Optional[LegalReport]) -> bool:
+    if not report:
+        return False
+    return bool(
+        isinstance(report.rera, dict) and report.rera.get("status")
+        and isinstance(report.encumbrance, dict) and report.encumbrance.get("status")
+        and isinstance(report.property_tax, dict) and report.property_tax.get("status")
+        and isinstance(report.builder_track_record, dict) and report.builder_track_record.get("status")
+    )
+
+
+async def _find_existing_report(prop_id: ObjectId) -> Optional[LegalReport]:
+    return await LegalReport.find_one({"$or": [{"property.$id": prop_id}, {"property": prop_id}]})
+
+
 @router.post("/analyze")
 @limiter.limit("5/minute")
 async def analyze_property_legal(request: Request, req: LegalAnalyzeRequest, background_tasks: BackgroundTasks):
@@ -32,9 +47,8 @@ async def analyze_property_legal(request: Request, req: LegalAnalyzeRequest, bac
     if not prop:
         raise HTTPException(404, "Property not found")
 
-    # Check if report already exists
-    existing = await LegalReport.find_one(LegalReport.property == prop.id)
-    if existing:
+    existing = await _find_existing_report(prop.id)
+    if _is_report_valid(existing):
         return {
             "status": "success",
             "message": "Legal report already exists",
@@ -44,7 +58,7 @@ async def analyze_property_legal(request: Request, req: LegalAnalyzeRequest, bac
     # Run analysis in background
     async def _run_analysis():
         try:
-            await legal_agent.analyze_property(prop, req.user_id)
+            await legal_agent.analyze_property(prop, req.user_id, existing_report=existing)
         except Exception as e:
             print(f"[LegalRoute] Background analysis error: {e}")
 
@@ -58,22 +72,20 @@ async def analyze_property_legal(request: Request, req: LegalAnalyzeRequest, bac
 
 
 @router.get("/report/{property_id}")
-async def get_legal_report(property_id: str, user_id: Optional[str] = None):
-    """Fetch the legal report for a property. Generates on-demand if missing."""
+async def get_legal_report(property_id: str, user_id: Optional[str] = None, refresh: bool = False):
+    """Fetch the legal report for a property. Generates on-demand if missing or stale/empty."""
     if not ObjectId.is_valid(property_id):
         raise HTTPException(400, "Invalid property ID")
 
-    # Try to find existing report
     prop = await Property.get(ObjectId(property_id))
     if not prop:
         raise HTTPException(404, "Property not found")
 
-    report = await LegalReport.find_one(LegalReport.property == prop.id)
+    report = await _find_existing_report(prop.id)
 
-    if not report:
-        # Generate on-demand
+    if refresh or not _is_report_valid(report):
         try:
-            report = await legal_agent.analyze_property(prop, user_id=user_id)
+            report = await legal_agent.analyze_property(prop, user_id=user_id, existing_report=report)
         except Exception as e:
             raise HTTPException(500, f"Legal analysis failed: {str(e)}")
 

@@ -13,12 +13,13 @@ from config import settings
 from database.models.property import Property
 from database.models.legal_report import LegalReport
 from services.activity_logger import log_activity
+from services.ai_client import generate_llm_text
 
 
 class LegalAgent:
     """
     AI-powered legal verification agent.
-    Uses Gemini to research and analyse property legal standing.
+    Uses Gemini (>=3.5) to research and analyse property legal standing.
     """
 
     def __init__(self):
@@ -26,7 +27,12 @@ class LegalAgent:
             genai.configure(api_key=settings.gemini_api_key)
         self.model = genai.GenerativeModel("gemini-3.5-flash")
 
-    async def analyze_property(self, property_doc: Property, user_id: Optional[str] = None) -> LegalReport:
+    async def analyze_property(
+        self,
+        property_doc: Property,
+        user_id: Optional[str] = None,
+        existing_report: Optional[LegalReport] = None,
+    ) -> LegalReport:
         """
         Run a comprehensive legal analysis on a property.
         Returns a persisted LegalReport document.
@@ -45,18 +51,28 @@ class LegalAgent:
         # Generate plain-English summary
         summary = await self._generate_summary(parsed, overall_risk, property_doc)
 
-        # Build and save the report
-        report = LegalReport(
-            property=property_doc.id,
-            rera=parsed.get("rera", {}),
-            encumbrance=parsed.get("encumbrance", {}),
-            property_tax=parsed.get("property_tax", {}),
-            builder_track_record=parsed.get("builder_track_record", {}),
-            overall_risk=overall_risk,
-            plain_english_summary=summary,
-            generated_at=datetime.now(timezone.utc),
-        )
-        await report.insert()
+        if existing_report is not None:
+            existing_report.rera = parsed.get("rera", {})
+            existing_report.encumbrance = parsed.get("encumbrance", {})
+            existing_report.property_tax = parsed.get("property_tax", {})
+            existing_report.builder_track_record = parsed.get("builder_track_record", {})
+            existing_report.overall_risk = overall_risk
+            existing_report.plain_english_summary = summary
+            existing_report.generated_at = datetime.now(timezone.utc)
+            await existing_report.save()
+            report = existing_report
+        else:
+            report = LegalReport(
+                property=property_doc.id,
+                rera=parsed.get("rera", {}),
+                encumbrance=parsed.get("encumbrance", {}),
+                property_tax=parsed.get("property_tax", {}),
+                builder_track_record=parsed.get("builder_track_record", {}),
+                overall_risk=overall_risk,
+                plain_english_summary=summary,
+                generated_at=datetime.now(timezone.utc),
+            )
+            await report.insert()
 
         # Update property legal status
         property_doc.legal_status = overall_risk
@@ -151,17 +167,82 @@ Respond in this EXACT JSON format:
 Return ONLY valid JSON, no markdown formatting.
 """
         try:
-            response = await self.model.generate_content_async(prompt)
-            return response.text
+            return await generate_llm_text(prompt, format_json=True, gemini_model="gemini-3.5-flash")
         except Exception as e:
-            print(f"[LegalAgent] Gemini error: {e}")
+            print(f"[LegalAgent] LLM error: {e}")
             traceback.print_exc()
-            return "{}"
+            return ""
+
+    def _build_default_analysis(self, prop: Property) -> Dict[str, Any]:
+        """Build property-specific preliminary fallback when LLM output is unavailable or incomplete."""
+        subject = prop.apartment_name or prop.title or f"{prop.bhk} in {prop.locality}"
+        city = prop.city or "this city"
+        locality = prop.locality or city
+        flags = list(prop.photo_red_flags or [])
+
+        if prop.rera_registered and prop.rera_number:
+            rera = {
+                "status": "Registered",
+                "number": prop.rera_number,
+                "complaints": 0,
+                "details": f"Listing for {subject} reports RERA number {prop.rera_number}. Cross-check active status on the state RERA portal.",
+            }
+        else:
+            rera = {
+                "status": "Unknown",
+                "number": "N/A",
+                "complaints": 0,
+                "details": (
+                    f"No RERA registration number was provided in the {prop.source_platform or 'source'} listing "
+                    f"for {subject} ({locality}, {city}). Verify applicability or registration on the state RERA portal."
+                ),
+            }
+
+        encumbrance = {
+            "status": "Manual Check Required",
+            "details": (
+                f"Encumbrance certificate (EC) for {subject} in {locality}, {city} cannot be verified from listing data alone. "
+                "Request a recent EC from the local sub-registrar before paying any token."
+            ),
+        }
+        property_tax = {
+            "status": "Unknown",
+            "details": (
+                f"Municipal property tax receipts for {subject} ({city}) should be inspected directly from the owner/society "
+                "to confirm no pending dues."
+            ),
+        }
+        builder_track_record = {
+            "status": "N/A" if not prop.apartment_name else "Average",
+            "details": (
+                f"Builder track record for {prop.apartment_name} requires independent RERA & resident check."
+                if prop.apartment_name
+                else f"Specific project/builder name was not listed for this {prop.bhk} in {locality}."
+            ),
+        }
+
+        flag_note = f" Note: {len(flags)} listing red flag(s) were also detected." if flags else ""
+        return {
+            "rera": rera,
+            "encumbrance": encumbrance,
+            "property_tax": property_tax,
+            "builder_track_record": builder_track_record,
+            "legal_references": [],
+            "key_risks": flags or ["Automated legal registry data incomplete — manual verification required"],
+            "recommendations": ["Verify RERA, EC, and latest property tax receipt before signing or paying a deposit"],
+            "summary": (
+                f"Preliminary checks for {subject} in {locality}, {city} remain incomplete because official RERA, "
+                f"encumbrance, and tax records are not present in the source listing.{flag_note} "
+                "Verify documents with the owner and a property lawyer before committing."
+            ),
+        }
 
     def _parse_analysis(self, raw: str, prop: Property) -> Dict[str, Any]:
-        """Parse Gemini's JSON response into structured data."""
+        """Parse Gemini's JSON response into structured data, falling back cleanly if empty/invalid."""
+        defaults = self._build_default_analysis(prop)
+        if not raw or not raw.strip():
+            return defaults
         try:
-            # Clean up potential markdown formatting
             cleaned = raw.strip()
             if cleaned.startswith("```"):
                 cleaned = cleaned.split("\n", 1)[1] if "\n" in cleaned else cleaned
@@ -170,35 +251,44 @@ Return ONLY valid JSON, no markdown formatting.
                 cleaned = cleaned.strip()
                 if cleaned.startswith("json"):
                     cleaned = cleaned[4:].strip()
-            return json.loads(cleaned)
+            parsed = json.loads(cleaned)
+            if not isinstance(parsed, dict) or not parsed:
+                return defaults
+            # Merge with defaults so missing sections never leave empty dicts treated as 'clean'
+            for key in ("rera", "encumbrance", "property_tax", "builder_track_record"):
+                section = parsed.get(key)
+                if not isinstance(section, dict) or not section.get("status"):
+                    parsed[key] = defaults[key]
+                elif not section.get("details"):
+                    section["details"] = defaults[key]["details"]
+            if not parsed.get("summary"):
+                parsed["summary"] = defaults["summary"]
+            return parsed
         except (json.JSONDecodeError, Exception) as e:
             print(f"[LegalAgent] Parse error: {e}")
-            # Return safe defaults
-            return {
-                "rera": {"status": "Not Applicable" if prop.listed_days_ago > 365 else "Unknown", "number": "N/A", "complaints": 0, "details": "Unable to verify RERA status automatically. Manual verification recommended."},
-                "encumbrance": {"status": "Manual Check Required", "details": "Automated encumbrance check could not be completed. Visit the local sub-registrar office for an official EC."},
-                "property_tax": {"status": "Unknown", "details": "Property tax status could not be verified. Check with the local municipal corporation."},
-                "builder_track_record": {"status": "N/A", "details": "Builder information not available for automated verification."},
-                "legal_references": [],
-                "key_risks": ["Automated verification incomplete — manual checks recommended"],
-                "recommendations": ["Consult a property lawyer before finalizing"],
-            }
+            return defaults
 
     def _compute_risk(self, parsed: Dict[str, Any]) -> str:
-        """Compute overall risk level algorithmically."""
+        """Compute overall risk level algorithmically. Never returns 'clean' when checks are unverified."""
+        rera_status = str(parsed.get("rera", {}).get("status") or "Unknown")
+        enc_status = str(parsed.get("encumbrance", {}).get("status") or "Manual Check Required")
+        tax_status = str(parsed.get("property_tax", {}).get("status") or "Unknown")
+        builder_status = str(parsed.get("builder_track_record", {}).get("status") or "N/A")
+        complaints = parsed.get("rera", {}).get("complaints", 0) or 0
+
         high_risk_triggers = [
-            parsed.get("rera", {}).get("status") == "Not Registered",
-            parsed.get("encumbrance", {}).get("status") == "Dispute",
-            parsed.get("builder_track_record", {}).get("status") == "Poor",
-            (parsed.get("rera", {}).get("complaints", 0) or 0) > 15,
+            rera_status == "Not Registered",
+            enc_status == "Dispute",
+            builder_status == "Poor",
+            complaints > 15,
         ]
 
         caution_triggers = [
-            parsed.get("rera", {}).get("status") == "Pending",
-            parsed.get("property_tax", {}).get("status") == "Dues Pending",
-            parsed.get("builder_track_record", {}).get("status") == "Average",
-            (parsed.get("rera", {}).get("complaints", 0) or 0) > 5,
-            parsed.get("encumbrance", {}).get("status") == "Manual Check Required",
+            rera_status in ("Pending", "Unknown"),
+            tax_status in ("Dues Pending", "Unknown"),
+            builder_status == "Average",
+            complaints > 5,
+            enc_status != "Clear",
         ]
 
         if any(high_risk_triggers):
