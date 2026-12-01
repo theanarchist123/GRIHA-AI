@@ -15,6 +15,7 @@ import google.generativeai as genai
 from config import settings
 from database.models.document import DocumentModel
 from services.activity_logger import log_activity
+from services.basic_document_check import basic_check, search_documents
 
 
 # Each model has its own quota, so the next one can answer when one is used up or overloaded.
@@ -213,16 +214,24 @@ Please provide the revised clause only. Make it professional, clear, and fair to
             extracted_text = await self.extract_text(file_bytes, filename)
             if not extracted_text.strip():
                 return self._failed("Couldn't read any text from this file.", extracted_text)
+        except AIUnavailable as e:
+            # Images need AI to read their text, so there is nothing to check.
+            return self._failed(str(e), extracted_text)
+        try:
             result = await self.analyze_text(extracted_text, doc_type)
         except AIUnavailable as e:
-            return self._failed(str(e), extracted_text)
+            try:
+                result = basic_check(extracted_text, doc_type)
+            except Exception as check_error:
+                print(f"[ContractAgent] Basic check failed: {check_error!r}")
+                return self._failed(str(e), extracted_text)
 
         clause_analysis = [
             c for c in result["clauses"]
             if isinstance(c, dict) and c.get("risk_level") in ("standard", "caution", "high")
         ]
         summary = result["summary"]
-        if len(extracted_text) > MAX_ANALYSIS_CHARS:
+        if len(extracted_text) > MAX_ANALYSIS_CHARS and not summary.startswith("Basic check"):
             summary += " Note: this document is long, so only its first part was analyzed."
         extracted_data = result.get("key_data") if isinstance(result.get("key_data"), dict) else {}
 
@@ -300,8 +309,8 @@ If the answer is not in the documents, say so clearly.
                     sources.append({"filename": doc.filename, "id": str(doc.id)})
 
             return {"answer": answer, "sources": sources}
-        except AIUnavailable as e:
-            return {"answer": f"{e} Please try again later.", "sources": []}
+        except AIUnavailable:
+            return {"answer": search_documents(question, documents), "sources": []}
         except Exception as e:
             print(f"[ContractAgent] Q&A error: {e}")
             return {

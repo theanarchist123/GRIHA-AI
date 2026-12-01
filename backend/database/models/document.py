@@ -6,7 +6,8 @@ from database.models.user import User
 from database.models.property import Property
 
 class DocumentModel(Document):
-    user: Link[User]
+    user: Optional[Link[User]] = None
+    clerk_id: Optional[str] = None
     property: Optional[Link[Property]] = None
     document_type: str = Field(..., description="rent_agreement, sale_deed, legal_report, receipt, photo")
     cloudinary_url: str
@@ -26,5 +27,6 @@ class DocumentModel(Document):
         name = "documents"
         indexes = [
             "user",
+            "clerk_id",
             "document_type",
         ]

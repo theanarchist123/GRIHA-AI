@@ -16,6 +16,18 @@ router = APIRouter(prefix="/api/documents", tags=["Documents"])
 contract_agent = ContractAgent()
 
 
+async def owned_by(clerk_id: str) -> dict:
+    """
+    Query for one user's documents. The user link is stored as a DBRef, so it must be
+    matched on "user.$id"; comparing it to a plain ID never matches.
+    """
+    conditions: list = [{"clerk_id": clerk_id}]
+    user = await User.find_one(User.clerk_id == clerk_id)
+    if user:
+        conditions.append({"user.$id": user.id})
+    return {"$or": conditions}
+
+
 def load_document_bytes(file: Optional[UploadFile], blob_url: Optional[str]) -> tuple[bytes, str]:
     if file is not None:
         return file.file.read(), file.filename or "uploaded-document"
@@ -90,6 +102,7 @@ async def upload_document(
     # Save to MongoDB
     doc = DocumentModel(
         user=user_ref,
+        clerk_id=clerk_id,
         property=ObjectId(property_id) if property_id and ObjectId.is_valid(property_id) else None,
         document_type=document_type,
         cloudinary_url=local_url,
@@ -114,18 +127,11 @@ async def upload_document(
 @router.get("/")
 async def list_documents(clerk_id: Optional[str] = None, skip: int = 0, limit: int = 100):
     """List all documents for a user."""
-    total = 0
-    if clerk_id:
-        user = await User.find_one(User.clerk_id == clerk_id)
-        if user:
-            total = await DocumentModel.find(DocumentModel.user == user.id).count()
-            docs = await DocumentModel.find(DocumentModel.user == user.id).skip(skip).limit(limit).to_list()
-        else:
-            docs = []
-    else:
-        # Return all documents if no user filter (for demo)
-        total = await DocumentModel.find().count()
-        docs = await DocumentModel.find().skip(skip).limit(limit).to_list()
+    if not clerk_id:
+        return {"status": "success", "data": [], "total": 0, "skip": skip, "limit": limit}
+    query = await owned_by(clerk_id)
+    total = await DocumentModel.find(query).count()
+    docs = await DocumentModel.find(query).sort("-uploaded_at").skip(skip).limit(limit).to_list()
 
     result = []
     for doc in docs:
@@ -209,13 +215,8 @@ async def ask_documents(req: AskQuestionRequest):
     # Get user's documents
     docs = []
     if req.clerk_id:
-        user = await User.find_one(User.clerk_id == req.clerk_id)
-        if user:
-            docs = await DocumentModel.find(DocumentModel.user == user.id).to_list(length=20)
-    
-    if not docs:
-        # Fallback: use all documents (for demo)
-        docs = await DocumentModel.find().to_list(length=20)
+        query = await owned_by(req.clerk_id)
+        docs = await DocumentModel.find(query).sort("-uploaded_at").to_list(length=20)
 
     if not docs:
         return {
@@ -255,6 +256,7 @@ async def save_transcript(req: SaveTranscriptRequest):
     doc = DocumentModel(
         user=user_ref,
         property=ObjectId(req.property_id) if ObjectId.is_valid(req.property_id) else None,
+        clerk_id=req.clerk_id,
         document_type="negotiation_transcript",
         filename=f"Negotiation Transcript - {req.property_context}",
         ai_summary=summary,
